@@ -6009,7 +6009,8 @@ fn usage_window_label(label: &str) -> String {
 const USAGE_BAR_CELLS: usize = 36;
 
 /// A service band, then compact account sections. Percentages always mean USED;
-/// each numeric window is one tree row of gauge cells and its percentage.
+/// each numeric window is a summary row (label, percentage, reset) over a row
+/// of gauge cells.
 fn usage_card(
     group: &[&herdr_sidebar::usage::Provider],
     width: usize,
@@ -6017,7 +6018,6 @@ fn usage_card(
     folded: bool,
     selected: bool,
 ) -> Vec<Line<'static>> {
-    let _ = now;
     let Some(first) = group.first() else {
         return Vec::new();
     };
@@ -6119,6 +6119,16 @@ fn usage_card(
                 ));
             }
         }
+        // One column for the labels so the percentages line up, with room on
+        // both sides instead of gluing the text to the gauge.
+        let label_width = provider
+            .windows
+            .iter()
+            .filter(|w| w.used.is_finite() && (0.0..=100.0).contains(&w.used))
+            .map(|w| usage_window_label(&w.label).chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(width.saturating_sub(6 + 2 + 6));
         let window_count = provider.windows.len();
         for (index, w) in provider.windows.iter().enumerate() {
             if !w.used.is_finite() || !(0.0..=100.0).contains(&w.used) {
@@ -6134,25 +6144,31 @@ fn usage_card(
             let color = usage_color(w.used, w.limited);
             let pct = format!("{:.0}%", w.used);
             let status = if w.limited { " !" } else { "" };
-            let tree = if index + 1 == window_count {
-                "   └─ "
-            } else {
-                "   ├─ "
-            };
-            let prefix = format!("{tree}{} ", usage_window_label(&w.label));
-            let suffix = format!("{pct}{status}");
-            let prefix_width = Span::raw(prefix.as_str()).width();
-            let suffix_width = Span::raw(suffix.as_str()).width();
-            // One gap always separates the gauge from the percentage; the
-            // percentage sits at the row's right edge.
-            let available = width.saturating_sub(prefix_width + suffix_width + 1);
-            let cells = available.min(USAGE_BAR_CELLS);
-            let pad = width.saturating_sub(prefix_width + cells + suffix_width);
-            let mut row = vec![Span::styled(prefix, Style::default().dim())];
-            row.extend(usage_bar(w.used, cells, color));
-            row.push(Span::raw(" ".repeat(pad)));
-            row.push(Span::styled(suffix, Style::default().fg(color).bold()));
+            let last = index + 1 == window_count;
+            let tree = if last { "   └─ " } else { "   ├─ " };
+            let label = truncate_to(usage_window_label(&w.label), label_width.max(1));
+            let label_pad = label_width.saturating_sub(label.chars().count());
+            let reset = w
+                .resets_at
+                .map(|reset| format!("reset {}", short_duration(reset - now).replace(' ', "")))
+                .unwrap_or_default();
+            // Summary: tree, label column, two spaces, the used percentage,
+            // then the reset time at the right edge when it fits.
+            let left = format!("{tree}{label}{}  {pct}{status}", " ".repeat(label_pad));
+            let left_width = Span::raw(left.as_str()).width();
+            let mut row = vec![Span::styled(left, Style::default().fg(color).bold())];
+            if !reset.is_empty() && left_width + reset.len() + 1 < width {
+                row.push(Span::raw(" ".repeat(width - left_width - reset.len())));
+                row.push(Span::styled(reset, Style::default().dim()));
+            }
             lines.extend(herdr_sidebar::wrap::wrap_line(&Line::from(row), width));
+            // The gauge keeps the whole next row, indented under the labels.
+            let indent = if last { "       " } else { "   │   " };
+            let indent_width = Span::raw(indent).width();
+            let cells = width.saturating_sub(indent_width).min(USAGE_BAR_CELLS);
+            let mut gauge = vec![Span::styled(indent, Style::default().dim())];
+            gauge.extend(usage_bar(w.used, cells, color));
+            lines.push(Line::from(gauge));
         }
     }
     lines
@@ -6457,11 +6473,13 @@ mod tests {
             assert!(text.contains('▱'), "{text}");
             assert!(text.contains("7d"), "{text}");
             assert!(text.contains("44%"), "{text}");
-            assert!(!text.contains("reset"), "{text}");
+            if width >= 36 {
+                assert!(text.contains("reset 4h28m"), "{text}");
+            }
             for hidden in ["enormous", "readAt", "2026-", "Unknown", "Codex Plus"] {
                 assert!(!text.contains(hidden), "{hidden}: {text}");
             }
-            assert_eq!(lines.len(), 4, "{text}");
+            assert_eq!(lines.len(), 6, "{text}");
             assert!(lines.iter().all(|line| line.width() <= width), "{text}");
         }
         let mut stale = provider.clone();

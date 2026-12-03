@@ -677,6 +677,9 @@ fn write_state(path: &Path, state: State) {
     if !preserve_extension_settings(&mut value, existing.as_deref()) {
         return;
     }
+    // A typed preference: no explicit theme means auto, so an older explicit
+    // theme must be cleared rather than kept as an extension field.
+    keep_explicit_icons(&mut value, state.icons);
     let Ok(settings) = serde_json::to_string_pretty(&value) else {
         return;
     };
@@ -708,6 +711,34 @@ fn preserve_extension_settings(value: &mut serde_json::Value, existing: Option<&
         }
     }
     true
+}
+
+/// `icons` is a typed preference, not an extension field: `None` means auto,
+/// so a value from an older settings file must not be kept.
+fn keep_explicit_icons(value: &mut serde_json::Value, icons: Option<crate::icons::IconTheme>) {
+    if icons.is_none()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.remove("icons");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_icons_clears_a_persisted_theme_and_keeps_extension_settings() {
+    let mut value = serde_json::json!({
+        "icons": "emoji",
+        "usage_source": "magpie",
+        "sidebar_width": 32
+    });
+    keep_explicit_icons(&mut value, None);
+    assert!(value.get("icons").is_none());
+    assert_eq!(value["usage_source"], "magpie");
+    assert_eq!(value["sidebar_width"], 32);
+
+    let mut explicit = serde_json::json!({"icons": "emoji"});
+    keep_explicit_icons(&mut explicit, Some(crate::icons::IconTheme::Material));
+    assert_eq!(explicit["icons"], "emoji", "the writer sets the new value");
 }
 
 #[cfg(test)]

@@ -5899,28 +5899,17 @@ fn usage_color(used: f64, limited: bool) -> Color {
     }
 }
 
-/// A `cells`-wide bar drawn as a thin line (`━` used, `─` left), so it sits
-/// mid-cell with air above and below instead of a full block crowding the
-/// label over it. `pace` puts a `┃` where an even pace would be by now —
-/// over the used part too, so "used more than the time gone" is visible.
-fn usage_bar(used: f64, cells: usize, color: Color, pace: Option<f64>) -> Vec<Span<'static>> {
+/// A `cells`-wide gauge (`▰` used, `▱` left). Filled cells count the used
+/// fraction, rounded down so the gauge never claims more than the plan used.
+fn usage_bar(used: f64, cells: usize, color: Color) -> Vec<Span<'static>> {
     let exact = used.clamp(0.0, 100.0) / 100.0 * cells as f64;
     let full = (exact.floor() as usize).min(cells);
-    // A half-cell cap for the fraction keeps small steps visible.
-    let half = exact - full as f64 >= 0.5 && full < cells;
-    let pace_cell = pace
-        .filter(|_| cells > 0)
-        .map(|p| (((p.clamp(0.0, 100.0) / 100.0) * cells as f64) as usize).min(cells - 1));
     (0..cells)
         .map(|cell| {
-            if Some(cell) == pace_cell {
-                Span::styled("┃", Style::default().fg(palette().header_accent).bold())
-            } else if cell < full {
-                Span::styled("━", Style::default().fg(color))
-            } else if cell == full && half {
-                Span::styled("╸", Style::default().fg(color))
+            if cell < full {
+                Span::styled("▰", Style::default().fg(color))
             } else {
-                Span::styled("─", Style::default().dim())
+                Span::styled("▱", Style::default().dim())
             }
         })
         .collect()
@@ -6016,8 +6005,11 @@ fn usage_window_label(label: &str) -> String {
     short(label).map_or_else(|| label.to_string(), str::to_string)
 }
 
+// 36 gauge cells: the width the Usage view was designed around.
+const USAGE_BAR_CELLS: usize = 36;
+
 /// A service band, then compact account sections. Percentages always mean USED;
-/// each numeric window has exactly a summary row and a thin pace-aware bar.
+/// each numeric window is one tree row of gauge cells and its percentage.
 fn usage_card(
     group: &[&herdr_sidebar::usage::Provider],
     width: usize,
@@ -6025,6 +6017,7 @@ fn usage_card(
     folded: bool,
     selected: bool,
 ) -> Vec<Line<'static>> {
+    let _ = now;
     let Some(first) = group.first() else {
         return Vec::new();
     };
@@ -6126,7 +6119,8 @@ fn usage_card(
                 ));
             }
         }
-        for w in &provider.windows {
+        let window_count = provider.windows.len();
+        for (index, w) in provider.windows.iter().enumerate() {
             if !w.used.is_finite() || !(0.0..=100.0).contains(&w.used) {
                 lines.extend(herdr_sidebar::wrap::wrap_line(
                     &Line::styled(
@@ -6139,41 +6133,26 @@ fn usage_card(
             }
             let color = usage_color(w.used, w.limited);
             let pct = format!("{:.0}%", w.used);
-            let status = if w.limited {
-                if width < 30 { " !" } else { " LIMIT" }
+            let status = if w.limited { " !" } else { "" };
+            let tree = if index + 1 == window_count {
+                "   └─ "
             } else {
-                ""
+                "   ├─ "
             };
-            let reset = w
-                .resets_at
-                .map(|reset| format!("reset {}", short_duration(reset - now).replace(' ', "")))
-                .unwrap_or_default();
-            let label_budget =
-                content_width.saturating_sub(pct.len() + status.len() + reset.len() + 2);
-            // On narrow panes reset information wins over a verbose window name.
-            let label = truncate_to(usage_window_label(&w.label), label_budget.max(2));
-            let left = format!("{label} {pct}{status}");
-            let left_width = Span::raw(left.as_str()).width();
-            let mut row = vec![
-                Span::raw("  "),
-                Span::styled(left, Style::default().fg(color).bold()),
-            ];
-            if !reset.is_empty() && left_width + reset.len() < content_width {
-                row.push(Span::raw(
-                    " ".repeat(content_width - left_width - reset.len()),
-                ));
-                row.push(Span::styled(reset, Style::default().dim()));
-            }
+            let prefix = format!("{tree}{} ", usage_window_label(&w.label));
+            let suffix = format!("{pct}{status}");
+            let prefix_width = Span::raw(prefix.as_str()).width();
+            let suffix_width = Span::raw(suffix.as_str()).width();
+            // One gap always separates the gauge from the percentage; the
+            // percentage sits at the row's right edge.
+            let available = width.saturating_sub(prefix_width + suffix_width + 1);
+            let cells = available.min(USAGE_BAR_CELLS);
+            let pad = width.saturating_sub(prefix_width + cells + suffix_width);
+            let mut row = vec![Span::styled(prefix, Style::default().dim())];
+            row.extend(usage_bar(w.used, cells, color));
+            row.push(Span::raw(" ".repeat(pad)));
+            row.push(Span::styled(suffix, Style::default().fg(color).bold()));
             lines.extend(herdr_sidebar::wrap::wrap_line(&Line::from(row), width));
-            let pace = match (w.resets_at, w.length_secs) {
-                (Some(reset), Some(len)) if len > 0 => {
-                    Some((1.0 - (reset - now) as f64 / len as f64).clamp(0.0, 1.0) * 100.0)
-                }
-                _ => None,
-            };
-            let mut bar = vec![Span::raw("  ")];
-            bar.extend(usage_bar(w.used, width.saturating_sub(3), color, pace));
-            lines.push(Line::from(bar));
         }
     }
     lines
@@ -6434,7 +6413,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_magpie_cards_hide_raw_metadata_and_keep_two_line_windows() {
+    fn compact_magpie_cards_hide_raw_metadata_and_gauge_each_window() {
         use herdr_sidebar::usage::{Provider, Window};
         let provider = Provider {
             name: "Codex",
@@ -6472,13 +6451,17 @@ mod tests {
             assert!(text.contains("Plus"), "{text}");
             // Fresh data carries no per-card timestamp.
             assert!(!text.contains("updated"), "{text}");
-            assert!(text.contains("5h 12%"), "{text}");
-            assert!(text.contains("reset 4h28m"), "{text}");
-            assert!(text.contains("7d 44%"), "{text}");
+            assert!(text.contains("5h"), "{text}");
+            assert!(text.contains("12%"), "{text}");
+            assert!(text.contains('▰'), "{text}");
+            assert!(text.contains('▱'), "{text}");
+            assert!(text.contains("7d"), "{text}");
+            assert!(text.contains("44%"), "{text}");
+            assert!(!text.contains("reset"), "{text}");
             for hidden in ["enormous", "readAt", "2026-", "Unknown", "Codex Plus"] {
                 assert!(!text.contains(hidden), "{hidden}: {text}");
             }
-            assert_eq!(lines.len(), 6, "{text}");
+            assert_eq!(lines.len(), 4, "{text}");
             assert!(lines.iter().all(|line| line.width() <= width), "{text}");
         }
         let mut stale = provider.clone();
@@ -6576,7 +6559,7 @@ mod tests {
             assert_eq!(usage_card(&[&provider], width, 0, true, true).len(), 1);
         }
         assert!(usage_card(&[], 24, 0, false, false).is_empty());
-        assert!(usage_bar(10.0, 0, Color::Reset, Some(20.0)).is_empty());
+        assert!(usage_bar(10.0, 0, Color::Reset).is_empty());
     }
 
     #[test]
@@ -6872,26 +6855,20 @@ mod tests {
     }
 
     #[test]
-    fn a_usage_bar_is_a_thin_line_with_the_pace_marker_even_over_the_fill() {
-        let text = |used, pace| {
-            usage_bar(used, 10, Color::Green, pace)
+    fn a_usage_gauge_fills_whole_cells_and_never_overstates() {
+        let text = |used| {
+            usage_bar(used, 10, Color::Green)
                 .iter()
                 .map(|s| s.content.to_string())
                 .collect::<String>()
         };
-        assert_eq!(text(50.0, None), "━━━━━─────");
-        assert_eq!(text(55.0, None), "━━━━━╸────", "a half cell shows");
-        assert_eq!(
-            text(50.0, Some(20.0)),
-            "━━┃━━─────",
-            "marker over the used part"
-        );
-        assert_eq!(text(10.0, Some(80.0)), "━───────┃─");
-        assert_eq!(
-            text(100.0, Some(100.0)),
-            "━━━━━━━━━┃",
-            "clamped to the last cell"
-        );
+        assert_eq!(text(50.0), "▰▰▰▰▰▱▱▱▱▱");
+        assert_eq!(text(0.0), "▱▱▱▱▱▱▱▱▱▱");
+        assert_eq!(text(100.0), "▰▰▰▰▰▰▰▰▰▰");
+        assert_eq!(text(120.0), "▰▰▰▰▰▰▰▰▰▰", "clamped");
+        assert_eq!(text(9.0), "▱▱▱▱▱▱▱▱▱▱", "rounds down");
+        assert_eq!(text(10.0), "▰▱▱▱▱▱▱▱▱▱");
+        assert_eq!(usage_bar(50.0, 0, Color::Green).len(), 0);
     }
 
     #[test]

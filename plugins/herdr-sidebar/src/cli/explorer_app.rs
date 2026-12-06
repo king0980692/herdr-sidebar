@@ -732,7 +732,16 @@ impl App {
             return None;
         }
         let shared = sidebar::load_state();
-        if !shared.sync_view || shared.activity() == mine {
+        let shared_activity = shared.activity();
+        if !shared.sync_view || shared_activity == mine {
+            return None;
+        }
+        if herdr_sidebar::host::is_dock()
+            && matches!(
+                shared_activity,
+                sidebar::Activity::SourceControl | sidebar::Activity::Search
+            )
+        {
             return None;
         }
         if !matches!(
@@ -741,7 +750,7 @@ impl App {
         ) {
             return None;
         }
-        match shared.activity() {
+        match shared_activity {
             sidebar::Activity::Explorer => self.overlay = None,
             sidebar::Activity::Usage => self.open_usage(),
             sidebar::Activity::Search => self.open_content_search(false),
@@ -1258,7 +1267,7 @@ impl App {
 
     /// Hand the pane to the other view (the supervisor swaps processes).
     fn switch_to(&mut self, view: View) -> Option<Exit> {
-        if !self.merged() || view == MY_VIEW {
+        if !self.merged() || view == MY_VIEW || herdr_sidebar::host::is_dock() {
             return None;
         }
         self.sidebar_state = sidebar::update_state(|state| {
@@ -1408,6 +1417,9 @@ impl App {
             let bare_switch = key.modifiers.is_empty()
                 && (self.search_text_unfocused() || matches!(self.overlay, Some(Overlay::Usage)));
             if ctrl || bare_switch {
+                if herdr_sidebar::host::is_dock() && matches!(c, '3' | '4') {
+                    return None;
+                }
                 if ctrl {
                     self.overlay = None;
                     self.suspended_search = None;
@@ -2539,7 +2551,9 @@ impl App {
     /// activity bar passes `false`, so the box is not focused and bare 1/2/3
     /// keep switching views until the user deliberately focuses it.
     pub fn open_content_search(&mut self, focus_query: bool) {
-        if matches!(self.overlay, Some(Overlay::ContentSearch { .. })) {
+        if herdr_sidebar::host::is_dock()
+            || matches!(self.overlay, Some(Overlay::ContentSearch { .. }))
+        {
             return;
         }
         self.overlay = Some(Overlay::ContentSearch {
@@ -4474,9 +4488,9 @@ impl App {
                 ("4", "search"),
             ]);
         }
-        // Docked: herdr shows, hides and sets it up.
+        // The dock only switches between Usage and Files. Herdr owns its settings and visibility.
         if herdr_sidebar::host::is_dock() {
-            hints.retain(|(key, _)| !matches!(*key, "s" | "b" | "q"));
+            hints.retain(|(key, _)| !matches!(*key, "s" | "b" | "q" | "3" | "4" | "ctrl+f"));
         }
         hints
     }
@@ -4529,6 +4543,7 @@ impl App {
         let outer_top = area.y;
         let outer_bottom = area.y + 2;
         let area = Rect::new(area.x, area.y + 1, area.width, 1);
+        let docked = herdr_sidebar::host::is_dock();
         let (exp_icon, search_icon, git_icon) = activity_icons(self.theme);
         let usage_icon = herdr_sidebar::ui::usage_icon(self.theme);
         let search_active = matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
@@ -4552,11 +4567,12 @@ impl App {
             Span::raw(format!(" {search_icon}{slack} ")),
         ];
         // Hit zones from the actual span widths (emoji vs nerd-glyph widths differ).
+        let visible_spans = if docked { 4 } else { spans.len() };
         let mut x = area.x;
-        let mut bounds = Vec::new();
-        for span in &spans {
+        let mut bounds = [(0, 0); 8];
+        for (span, bounds) in spans[..visible_spans].iter().zip(&mut bounds) {
             let w = span.width() as u16;
-            bounds.push((x, x + w));
+            *bounds = (x, x + w);
             x += w;
         }
         self.activity = ActivityZones {
@@ -4610,7 +4626,7 @@ impl App {
             }
         }
         // In dock mode the settings are herdr-native's (its settings page).
-        let gear_text = if herdr_sidebar::host::is_dock() {
+        let gear_text = if docked {
             String::new()
         } else {
             format!(" {} ", gear_icon(self.theme))
@@ -4630,9 +4646,9 @@ impl App {
             );
         }
 
+        let mut line = spans[..visible_spans].to_vec();
         let pad = usize::from(area.width)
-            .saturating_sub(spans.iter().map(Span::width).sum::<usize>() + usize::from(gear_w));
-        let mut line = spans.to_vec();
+            .saturating_sub(line.iter().map(Span::width).sum::<usize>() + usize::from(gear_w));
         line.push(Span::raw(" ".repeat(pad)));
         line.push(gear);
         frame.render_widget(Paragraph::new(Line::from(line)), area);

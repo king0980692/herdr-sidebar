@@ -256,21 +256,26 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
     } else {
         None
     };
+    let docked = crate::host::is_dock();
     let persisted = state::load_state();
     let initial_activity = std::env::var(state::INITIAL_ACTIVITY_ENV)
         .ok()
         .and_then(|value| ensure::Target::from_env_value(&value));
     crate::ui::set_color_theme(persisted.color_theme);
-    let mut view = initial_activity.map_or_else(
-        || {
-            pinned.unwrap_or(if persisted.merged {
-                persisted.active
-            } else {
-                View::Explorer
-            })
-        },
-        ensure::Target::initial_view,
-    );
+    let mut view = if docked {
+        View::Explorer
+    } else {
+        initial_activity.map_or_else(
+            || {
+                pinned.unwrap_or(if persisted.merged {
+                    persisted.active
+                } else {
+                    View::Explorer
+                })
+            },
+            ensure::Target::initial_view,
+        )
+    };
 
     // Unix launchers use plugin.pane.open so Herdr starts this argv directly,
     // with no shell prompt between the split and the TUI. Keep the host's cwd
@@ -328,7 +333,9 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
     };
     // Some(focus_query) opens the Search view on the next Explorer render;
     // None doesn't. A resumed search restores unfocused (a switch, not a find).
-    let mut search_on_open: Option<bool> = if initial_activity == Some(ensure::Target::Search) {
+    let mut search_on_open = if docked {
+        None
+    } else if initial_activity == Some(ensure::Target::Search) {
         Some(false)
     } else {
         (pinned.is_none()

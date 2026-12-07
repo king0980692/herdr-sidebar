@@ -56,8 +56,8 @@ pub struct Step {
 pub struct DockFollow {
     last_poll: Option<Instant>,
     viewed: Option<Viewed>,
-    /// The root last shown in each workspace.
-    roots: HashMap<String, PathBuf>,
+    /// The last displayed root and pane location in each workspace.
+    roots: HashMap<String, (PathBuf, Viewed)>,
     /// When the settings last changed, as last seen.
     settings_seen: Option<std::time::SystemTime>,
 }
@@ -91,17 +91,22 @@ impl DockFollow {
         match previous {
             // Another workspace: its own root, else where it works now.
             Some(previous) if previous.workspace_id != viewed.workspace_id => {
-                self.roots
-                    .insert(previous.workspace_id, current_root.to_path_buf());
+                self.roots.insert(
+                    previous.workspace_id.clone(),
+                    (current_root.to_path_buf(), previous),
+                );
                 step.root = self
                     .roots
                     .get(&viewed.workspace_id)
-                    .cloned()
+                    .filter(|(_, location)| {
+                        !follow_cwd || viewed.cwd.is_none() || location == &viewed
+                    })
+                    .map(|(root, _)| root.clone())
                     .or(viewed.cwd.clone());
             }
-            // The same one: a pane that changed directory leads the tree.
+            // Focus or cwd changed in this workspace: follow the pane again.
             Some(previous) => {
-                if follow_cwd && viewed.cwd.is_some() && viewed.cwd != previous.cwd {
+                if follow_cwd && previous != viewed {
                     step.root = viewed.cwd.clone();
                 }
             }
@@ -149,6 +154,34 @@ mod tests {
         assert_eq!(step.root.as_deref(), Some(Path::new("/a/src")));
         let step = follow.step(viewed("w1", "/a/docs"), Path::new("/a/src"), false);
         assert_eq!(step.root, None);
+    }
+
+    #[test]
+    fn returning_to_a_workspace_follows_its_pane_if_the_cwd_changed_while_away() {
+        for follow_cwd in [true, false] {
+            let mut follow = DockFollow::default();
+            follow.step(viewed("w1", "/a"), Path::new("/"), follow_cwd);
+            follow.step(viewed("w2", "/b"), Path::new("/a/picked"), follow_cwd);
+            let step = follow.step(viewed("w1", "/a/new"), Path::new("/b"), follow_cwd);
+            let expected = if follow_cwd { "/a/new" } else { "/a/picked" };
+            assert_eq!(step.root.as_deref(), Some(Path::new(expected)));
+        }
+    }
+
+    #[test]
+    fn focusing_another_pane_follows_its_cwd_even_when_both_panes_share_it() {
+        let mut follow = DockFollow::default();
+        let first = viewed("w1", "/a");
+        follow.step(first.clone(), Path::new("/"), true);
+        assert_eq!(
+            follow.step(first.clone(), Path::new("/manual"), true).root,
+            None
+        );
+        let mut second = first;
+        second.pane_id = Some("w1:p2".into());
+        let step = follow.step(second, Path::new("/manual"), true);
+        assert_eq!(step.anchor_pane.as_deref(), Some("w1:p2"));
+        assert_eq!(step.root.as_deref(), Some(Path::new("/a")));
     }
 
     #[test]

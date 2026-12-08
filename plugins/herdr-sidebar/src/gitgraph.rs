@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 pub const COMMIT_LIMIT: usize = 500;
 
 /// Distinct lane colors the layout cycles through.
-pub const LANE_PALETTE_SIZE: u8 = 8;
+pub const LANE_PALETTE_SIZE: u8 = 12;
 
 const EMPTY: char = ' ';
 const PIPE: char = '│';

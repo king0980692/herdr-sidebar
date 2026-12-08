@@ -23,7 +23,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use herdr_sidebar::gitgraph::{
     self, BranchFilter, CommitDetail, GraphCell, GraphRow, RefKind, classify_ref,
 };
-use herdr_sidebar::ui::{draw_scrollbar, hits, palette, selection_style};
+use herdr_sidebar::ui::{draw_scrollbar, hits, is_light, palette, selection_style};
 
 /// How often HEAD and the refs are checked for movement.
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -972,18 +972,132 @@ fn graph_offset(width: usize, lanes: usize) -> usize {
     width.saturating_sub(lanes * 2 - 1) / 2
 }
 
+/// git-graph-tui's lane colors (VS Code Git Graph's `git-graph.graph.colours`):
+/// blue, magenta, green, orange, purple, red, cyan, pink, lime, rust, violet,
+/// yellow.
+const LANES_DARK: [Color; 12] = [
+    Color::Rgb(0x00, 0x85, 0xd9),
+    Color::Rgb(0xd9, 0x00, 0x8f),
+    Color::Rgb(0x00, 0xd9, 0x0a),
+    Color::Rgb(0xd9, 0x85, 0x00),
+    Color::Rgb(0xa3, 0x00, 0xd9),
+    Color::Rgb(0xff, 0x00, 0x00),
+    Color::Rgb(0x00, 0xd9, 0xcc),
+    Color::Rgb(0xe1, 0x38, 0xe8),
+    Color::Rgb(0x85, 0xd9, 0x00),
+    Color::Rgb(0xdc, 0x5b, 0x23),
+    Color::Rgb(0x6f, 0x24, 0xd6),
+    Color::Rgb(0xff, 0xcc, 0x00),
+];
+
+/// The same hues on a light background, the bright ones darkened.
+const LANES_LIGHT: [Color; 12] = [
+    Color::Rgb(0x00, 0x85, 0xd9),
+    Color::Rgb(0xd9, 0x00, 0x8f),
+    Color::Rgb(0x00, 0xa6, 0x08),
+    Color::Rgb(0xc2, 0x77, 0x00),
+    Color::Rgb(0xa3, 0x00, 0xd9),
+    Color::Rgb(0xe0, 0x00, 0x00),
+    Color::Rgb(0x00, 0xa8, 0x9e),
+    Color::Rgb(0xc9, 0x2f, 0xd0),
+    Color::Rgb(0x5f, 0x96, 0x00),
+    Color::Rgb(0xdc, 0x5b, 0x23),
+    Color::Rgb(0x6f, 0x24, 0xd6),
+    Color::Rgb(0xa6, 0x84, 0x00),
+];
+
 fn lane_color(index: u8) -> Color {
-    let colors = palette();
-    match index % gitgraph::LANE_PALETTE_SIZE {
-        0 => colors.accent,
-        1 => colors.added,
-        2 => colors.modified,
-        3 => colors.renamed,
-        4 => colors.deleted,
-        5 => colors.untracked,
-        6 => colors.header_accent,
-        _ => colors.conflict,
+    let lanes = if is_light() {
+        &LANES_LIGHT
+    } else {
+        &LANES_DARK
+    };
+    lanes[usize::from(index) % lanes.len()]
+}
+
+/// git-graph-tui's text colors, for a dark or a light background.
+struct Ink {
+    tag: Color,
+    hash: Color,
+    author: Color,
+    date: Color,
+    added: Color,
+    deleted: Color,
+}
+
+fn ink() -> Ink {
+    if is_light() {
+        let gold = Color::Rgb(0xa6, 0x84, 0x00);
+        Ink {
+            tag: gold,
+            hash: Color::Indexed(244),
+            author: Color::Indexed(241),
+            date: Color::Indexed(241),
+            added: Color::Green,
+            deleted: Color::Red,
+        }
+    } else {
+        Ink {
+            tag: Color::Yellow,
+            hash: Color::DarkGray,
+            author: Color::Gray,
+            date: Color::Gray,
+            added: Color::LightGreen,
+            deleted: Color::LightRed,
+        }
     }
+}
+
+/// Readable text on a badge filled with `bg`: white on dark, black on light.
+fn badge_text(bg: Color) -> Color {
+    match bg {
+        Color::Rgb(r, g, b) => {
+            let luma = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+            if luma < 128_000 {
+                Color::White
+            } else {
+                Color::Black
+            }
+        }
+        _ => Color::Black,
+    }
+}
+
+/// The lane color of `row`'s commit.
+fn node_lane(row: &GraphRow) -> Color {
+    row.cells
+        .iter()
+        .find(|c| is_node(c.ch))
+        .map_or(LANES_DARK[0], |c| lane_color(c.color))
+}
+
+/// Columns a ref badge takes beyond its name: a cell of padding each side,
+/// and `○ ` before the current branch.
+fn badge_extra(kind: RefKind) -> usize {
+    if kind == RefKind::Head { 4 } else { 2 }
+}
+
+/// A ref badge as git-graph-tui draws it: the name on its commit's lane
+/// color (tags gold), the current branch marked `○` and bold, remotes
+/// italic.
+fn badge(kind: RefKind, name: String, lane: Color) -> Vec<Span<'static>> {
+    let bg = if kind == RefKind::Tag {
+        ink().tag
+    } else {
+        lane
+    };
+    let mut style = Style::default().fg(badge_text(bg)).bg(bg);
+    style = match kind {
+        RefKind::Head => style.add_modifier(Modifier::BOLD),
+        RefKind::Remote => style.add_modifier(Modifier::ITALIC),
+        _ => style,
+    };
+    let mut spans = Vec::with_capacity(2);
+    if kind == RefKind::Head {
+        spans.push(Span::styled("○ ", Style::default().fg(bg)));
+    }
+    spans.push(Span::styled(format!(" {name} "), style));
+    spans
 }
 
 fn is_node(ch: char) -> bool {
@@ -1061,22 +1175,6 @@ fn is_head(row: &GraphRow) -> bool {
         .any(|r| classify_ref(r).0 == RefKind::Head)
 }
 
-fn ref_style(kind: RefKind) -> Style {
-    let colors = palette();
-    let color = match kind {
-        RefKind::Head => colors.header_accent,
-        RefKind::Local => colors.added,
-        RefKind::Remote => colors.renamed,
-        RefKind::Tag => colors.modified,
-    };
-    let style = Style::default().fg(color);
-    if kind == RefKind::Head {
-        style.add_modifier(Modifier::BOLD)
-    } else {
-        style
-    }
-}
-
 /// Refs in the order they deserve the room: HEAD's branch, local branches,
 /// remote branches, tags.
 fn ordered_refs(refs: &[String]) -> Vec<(RefKind, &str)> {
@@ -1146,7 +1244,7 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
     let node_color = node_cells
         .iter()
         .find(|c| is_node(c.ch))
-        .map_or(palette().accent, |c| lane_color(c.color));
+        .map_or(LANES_DARK[0], |c| lane_color(c.color));
     let node_style = if look.selected {
         // Filled with its lane's color: shape and brightness change.
         Some(
@@ -1157,7 +1255,7 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
     } else if look.matched {
         Some(
             Style::default()
-                .fg(palette().accent)
+                .fg(ink().tag)
                 .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
         )
     } else if look.hovered {
@@ -1192,7 +1290,7 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
 fn preview_lines(row: &GraphRow, width: usize, now: i64) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if !row.commit.refs.is_empty() {
-        let (spans, _) = ref_pills(&row.commit.refs, width, false);
+        let (spans, _) = ref_pills(&row.commit.refs, width, false, node_lane(row));
         lines.push(Line::from(spans));
     }
     for text in subject_lines(&row.commit.subject, width) {
@@ -1204,7 +1302,7 @@ fn preview_lines(row: &GraphRow, width: usize, now: i64) -> Vec<Line<'static>> {
 
 /// Ref names that fit in `room`, most important first; the rest are
 /// counted as `+N`. `one` shows only the first, as narrow docks need.
-fn ref_pills(refs: &[String], room: usize, one: bool) -> (Vec<Span<'static>>, usize) {
+fn ref_pills(refs: &[String], room: usize, one: bool, lane: Color) -> (Vec<Span<'static>>, usize) {
     let refs = ordered_refs(refs);
     let mut spans = Vec::new();
     let mut used = 0;
@@ -1216,18 +1314,19 @@ fn ref_pills(refs: &[String], room: usize, one: bool) -> (Vec<Span<'static>>, us
             String::new()
         };
         let gap = usize::from(shown > 0);
-        let fits_all = gap + name.width() + more.width() <= room.saturating_sub(used);
+        let extra = badge_extra(*kind);
+        let fits_all = gap + extra + name.width() + more.width() <= room.saturating_sub(used);
         let last_allowed = one || !fits_all;
         if last_allowed {
             // The last one shown: truncated if it must be, then the count.
-            let name_room = room.saturating_sub(used + gap + more.width());
+            let name_room = room.saturating_sub(used + gap + extra + more.width());
             if name_room >= 3 || (shown == 0 && name_room >= 2) {
                 let name = truncate(name, name_room);
-                used += gap + name.width();
+                used += gap + extra + name.width();
                 if gap > 0 {
                     spans.push(Span::raw(" "));
                 }
-                spans.push(Span::styled(name, ref_style(*kind)));
+                spans.extend(badge(*kind, name, lane));
                 if !more.is_empty() {
                     used += more.width();
                     spans.push(Span::raw(more).dim());
@@ -1247,25 +1346,25 @@ fn ref_pills(refs: &[String], room: usize, one: bool) -> (Vec<Span<'static>>, us
         if gap > 0 {
             spans.push(Span::raw(" "));
         }
-        used += gap + name.width();
-        spans.push(Span::styled(name.to_string(), ref_style(*kind)));
+        used += gap + extra + name.width();
+        spans.extend(badge(*kind, name.to_string(), lane));
     }
     (spans, used)
 }
 
 /// `a1b2c3d · Sam Rivera · 3h` for the bottom strip.
 fn meta_line(row: &GraphRow, now: i64, width: usize) -> Line<'static> {
-    let colors = palette();
+    let ink = ink();
     let hash = row.short_hash().to_string();
     let age = gitgraph::relative_age(row.commit.timestamp, now);
     let author_room = width.saturating_sub(hash.width() + age.width() + 7);
     let author = truncate(&row.commit.author, author_room);
     Line::from(vec![
-        Span::styled(hash, Style::default().fg(colors.modified).bold()),
+        Span::styled(hash, Style::default().fg(ink.hash)),
         Span::raw(" · ").dim(),
-        Span::raw(author),
+        Span::styled(author, Style::default().fg(ink.author)),
         Span::raw(" · ").dim(),
-        Span::raw(age).dim(),
+        Span::styled(age, Style::default().fg(ink.date)),
     ])
 }
 
@@ -1278,16 +1377,18 @@ fn detail_lines(
         Ok(detail) => detail,
         Err(e) => return wrap(e, width).into_iter().map(Line::raw).collect(),
     };
-    let colors = palette();
+    let ink = ink();
     let mut lines = vec![Line::from(vec![Span::styled(
         truncate(&detail.hash, width),
-        Style::default().fg(colors.modified).bold(),
+        Style::default().fg(ink.hash).bold(),
     )])];
     if let Some(row) = row {
+        let lane = node_lane(row);
         let mut spans: Vec<Span> = Vec::new();
         let mut used = 0;
         for (kind, name) in ordered_refs(&row.commit.refs) {
-            if used > 0 && used + 1 + name.width() > width {
+            let extra = badge_extra(kind);
+            if used > 0 && used + 1 + extra + name.width() > width {
                 lines.push(Line::from(std::mem::take(&mut spans)));
                 used = 0;
             }
@@ -1295,9 +1396,9 @@ fn detail_lines(
                 spans.push(Span::raw(" "));
                 used += 1;
             }
-            let text = truncate(name, width);
-            used += text.width();
-            spans.push(Span::styled(text, ref_style(kind)));
+            let text = truncate(name, width.saturating_sub(extra).max(1));
+            used += extra + text.width();
+            spans.extend(badge(kind, text, lane));
         }
         if !spans.is_empty() {
             lines.push(Line::from(spans));
@@ -1332,7 +1433,7 @@ fn detail_lines(
 
 /// ` path | 12 +++--`, path kept from its end, the bars colored.
 fn stat_line(stat: &str, width: usize) -> Line<'static> {
-    let colors = palette();
+    let ink = ink();
     let Some((path, change)) = stat.rsplit_once('|') else {
         return Line::raw(truncate(stat, width)).dim();
     };
@@ -1348,11 +1449,7 @@ fn stat_line(stat: &str, width: usize) -> Line<'static> {
     if !bars.is_empty() {
         spans.push(Span::raw(" "));
         for ch in bars.chars().take(10) {
-            let color = if ch == '+' {
-                colors.added
-            } else {
-                colors.deleted
-            };
+            let color = if ch == '+' { ink.added } else { ink.deleted };
             spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
         }
     }
@@ -1554,7 +1651,7 @@ mod tests {
         commit.refs = vec!["HEAD -> main".into(), "origin/main".into()];
         let rows = layout_graph(vec![commit]);
         let lines = preview_lines(&rows[0], 18, 0);
-        assert_eq!(text(&lines[0]), "main origin/main");
+        assert_eq!(text(&lines[0]), "○  main   origin… ");
         let words: Vec<String> = lines[1..lines.len() - 1].iter().map(text).collect();
         assert_eq!(
             words.join(" "),
@@ -1578,12 +1675,30 @@ mod tests {
             "tag: v1".into(),
             "HEAD -> main".into(),
         ];
-        let (spans, _) = ref_pills(&refs, 20, true);
+        let lane = LANES_DARK[0];
+        let (spans, used) = ref_pills(&refs, 20, true, lane);
         let shown: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(shown, "main+2");
-        let (spans, _) = ref_pills(&refs, 40, false);
+        assert_eq!(shown, "○  main +2");
+        assert_eq!(used, shown.width());
+        let (spans, used) = ref_pills(&refs, 40, false, lane);
         let shown: String = spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(shown, "main origin/main v1");
+        assert_eq!(shown, "○  main   origin/main   v1 ");
+        assert_eq!(used, shown.width());
+    }
+
+    #[test]
+    fn badges_use_the_lane_color_and_tags_are_gold() {
+        let lane = LANES_DARK[2];
+        let local = badge(RefKind::Local, "dev".into(), lane);
+        assert_eq!(local[0].style.bg, Some(lane));
+        assert_eq!(local[0].style.fg, Some(Color::Black));
+        let remote = badge(RefKind::Remote, "origin/dev".into(), LANES_DARK[0]);
+        assert_eq!(remote[0].style.fg, Some(Color::White));
+        let tag = badge(RefKind::Tag, "v1".into(), lane);
+        assert_eq!(tag[0].style.bg, Some(Color::Yellow));
+        let head = badge(RefKind::Head, "main".into(), lane);
+        assert_eq!(head[0].content, "○ ");
+        assert_eq!(lane_color(12), lane_color(0));
     }
 
     #[test]

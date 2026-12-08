@@ -13,8 +13,8 @@ One herdr plugin, a VS Code-style sidebar for the terminal, as a **self-containe
   (in-process, instant); the ⚙ settings can split them into separate Explorer /
   Source Control panes (`--view explorer|git` pins a pane's starting view). `--preview`
   runs the file-preview pane. Every view lives in `src/cli/explorer_app.rs`; Source
-  Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
-  `src/gitgraph.rs`), opened in-process like Usage. Shared pieces (icons, ipc, launch parsing, state, ui helpers, git
+  Control runs git-graph-tui (`ggt`) in the same terminal (`src/cli/git_graph.rs`).
+  Shared pieces (icons, ipc, launch parsing, state, ui helpers, git
   plumbing + `gitdeco` decorations) are lib modules — nothing is copy-mirrored anymore.
 
 There is deliberately **no root cargo workspace**: `herdr plugin install <owner>/<repo>/<subdir>`
@@ -95,20 +95,18 @@ graph; Search stays hidden there.
 
 ## Git Graph (the Source Control activity)
 
-- The staging/commit/drawer panel (`scm_app.rs`) was retired for a read-only
-  graph; tag `archive/source-control-tab` holds the last version. Notes below
-  about Source Control drafts, drawers and staging describe that archive.
-- `View::SourceControl`, `Activity::SourceControl`, `Target::SourceControl`
-  (`source-control`) and F11 are kept: they are persisted state and host
-  contracts. `View::SourceControl` now starts the explorer with the graph open.
-- Lane layout is ported from jorge-huxley/herdr-git-graph (MIT) with one column
-  per lane, capped at 2/5 of the width; the cut shows `…` or keeps the commit dot.
-  Rows are lanes + one ref pill (HEAD > local > remote > tag, at most a third of
-  the rest) + subject; details float over the list, anchored to the row.
-- `git log` never runs on the event loop: a background thread checks a
-  `rev-parse HEAD` + `for-each-ref` signature every 2 s and reloads (≤500
-  commits) only when it changed. All git calls are read-only (no optional locks,
-  hooks or external diff).
+- `3` runs `ggt` (king0980692/git-graph-tui, upstream allient/git-graph-tui):
+  the event loop gets `Exit::GitGraph`, restores the terminal, runs `ggt` in the
+  sidebar's root with `GIT_GRAPH_TUI_NO_UPDATE_CHECK=1` (and right-click routing
+  off when docked), then re-inits the terminal and returns to Explorer/Usage.
+  The sidebar's own loops (cwd follow, heartbeat) pause while it runs.
+- Lookup: `$HERDR_SIDEBAR_GGT`, beside the current executable, then `PATH`.
+  Missing `ggt` is a footer notice, never an error exit.
+- `Activity::SourceControl` from another sidebar is not followed: launching a
+  program everywhere at once is wrong. `View::SourceControl`, `Target::SourceControl`
+  and F11 still mean "open Git Graph".
+- Archives: tag `archive/source-control-tab` (staging panel),
+  `archive/narrow-git-graph` (the in-house graph that came before ggt).
 
 ## Usage system metrics
 

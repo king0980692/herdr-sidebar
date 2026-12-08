@@ -8,7 +8,7 @@
 //! `--*` stdin→stdout helpers expose the unit-tested launch calculations.
 
 mod explorer_app;
-mod scm_app;
+mod graph_view;
 
 use std::cell::RefCell;
 use std::io::Read;
@@ -19,8 +19,6 @@ use crate::{ensure, launch, state, viewer};
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use state::{Exit, View};
 
-/// How often the source-control view re-reads `git status` while idle.
-const REFRESH_EVERY: Duration = Duration::from_millis(1500);
 const ANIMATION_FRAME: Duration = Duration::from_millis(120);
 
 /// The sidebar's command line, without the program name: `args[0]` is the
@@ -358,8 +356,18 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
                 std::mem::take(&mut search_on_open),
                 std::mem::take(&mut quick_open_on_open),
                 std::mem::take(&mut usage_on_open),
+                false,
             ),
-            View::SourceControl => run_scm(&mut terminal, Rc::clone(&cwd_follower), &mut roots),
+            // Source Control is the commit graph, inside the explorer.
+            View::SourceControl => run_explorer(
+                &mut terminal,
+                Rc::clone(&cwd_follower),
+                &mut roots,
+                None,
+                false,
+                false,
+                true,
+            ),
         };
         match exit {
             Ok(Exit::Quit) => {
@@ -594,8 +602,12 @@ fn run_explorer(
     search_on_open: Option<bool>,
     quick_open_on_open: bool,
     usage_on_open: bool,
+    graph_on_open: bool,
 ) -> std::io::Result<Exit> {
     let mut app = explorer_app::App::new(roots.root.clone(), cwd_follower);
+    if graph_on_open {
+        app.open_git_graph();
+    }
     if let Some(focus_query) = search_on_open {
         app.open_content_search(focus_query);
     }
@@ -640,57 +652,6 @@ fn run_explorer(
             return Ok(exit);
         }
         roots.record(&app.root_path());
-    }
-}
-
-/// The source-control view's event loop: poll + tick so external changes and
-/// finished background work (✧ suggestions, syncs) show up on their own.
-fn run_scm(
-    terminal: &mut ratatui::DefaultTerminal,
-    cwd_follower: Rc<RefCell<launch::CwdFollower>>,
-    roots: &mut RootMemory,
-) -> std::io::Result<Exit> {
-    let mut app = scm_app::App::new(roots.root.clone(), cwd_follower);
-    let mut last_tick = std::time::Instant::now();
-    loop {
-        terminal.draw(|frame| app.draw(frame))?;
-        let mut timeout = REFRESH_EVERY.saturating_sub(last_tick.elapsed());
-        if app.is_syncing() {
-            timeout = timeout.min(ANIMATION_FRAME);
-        }
-        if event::poll(timeout)? {
-            let exit = match event::read()? {
-                Event::Key(key) => app.on_key(key),
-                Event::Mouse(mouse) => app.on_mouse(mouse),
-                Event::Resize(width, _) => {
-                    app.on_resize(width);
-                    None
-                }
-                _ => None,
-            };
-            if let Some(exit) = exit {
-                // Switching drops this App and rebuilds it later, so it needs
-                // the same persistence gate as quitting or a draft would be
-                // lost despite the process staying alive.
-                if !app.persist_scm() {
-                    continue;
-                }
-                if exit == Exit::Quit {
-                    app.clear_identity();
-                }
-                return Ok(exit);
-            }
-        }
-        app.heartbeat();
-        app.poll_picker();
-        if last_tick.elapsed() >= REFRESH_EVERY {
-            app.tick();
-            last_tick = std::time::Instant::now();
-        }
-        if let Some(exit) = app.sync_activity() {
-            return Ok(exit);
-        }
-        roots.record(app.root_path());
     }
 }
 

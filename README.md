@@ -161,27 +161,20 @@ restart live panes just to compile. Old running panes keep their old code.
 working panes back manually. Third-party TUIs are not yet verified with takeover;
 `tab` remains the default.
 
-### Source Control
+### Source Control: Git Graph
 
-<div align="center">
-<img src="plugins/herdr-sidebar/docs/media/source-control.png" alt="Source Control view" width="920">
-</div>
+A read-only commit graph, laid out for a narrow sidebar (it also fills the files dock).
+Almost every column goes to the graph: colored lanes, one ref pill, and the subject.
 
-- Stage, unstage, discard, commit, inspect diffs, and sync with the upstream.
-- Click the branch name—in the panel header, a repository row, or the Git footer—to
-  switch branches, create one with **New branch…**, or track a remote branch.
-  Deleting an unmerged branch requires a separate force-delete confirmation.
-- Toggle changed files between list and folder tree with `t`, the view button, or Settings.
-  In tree view, use `←→` to fold folders and `m` to stage or unstage a folder.
-- Use one commit box per repository in multi-repo folders.
-- Draft a commit message with the ✧ button through the local `claude` CLI, with a
-  filename-based fallback when Claude is unavailable.
-- Browse commits, file history, branches, worktrees, remotes, stashes, and tags.
-- Keep branch and sync controls visible in every sidebar view with the compact Git footer;
-  hide it from Settings if you prefer the extra row.
-- Status refreshes while the pane is focused. To keep a Source Control pane updating as a
-  passive monitor (for example beside an agent), launch it with
-  `HERDR_SIDEBAR_BACKGROUND_REFRESH=1` in its environment.
+- Click a commit (or `Enter`) to float its details over the graph: refs, author, date,
+  the full message, and the changed files. Click it again or press Esc to close.
+- `d` (or right-click) opens the commit's patch in the preview pane; `y` copies its hash.
+- Click the `⎇` label (or `b`) to show all branches, local branches, or one branch.
+- `/` searches subjects, authors, hashes, and ref names.
+- The graph follows the sidebar's folder and reloads on its own when HEAD or a ref moves.
+
+The previous staging/commit panel is retired; tag `archive/source-control-tab`
+holds its last version. Branch switching and sync stay in the Git footer.
 
 ## Settings
 
@@ -194,11 +187,10 @@ when a newer stable release is available; linked development checkouts stay unto
 
 Settings persist across tabs and restarts. Configure:
 
-- Unified or separate Explorer and Source Control panes
+- Unified or separate Explorer and Source Control (graph) panes
 - Left/right docking and preferred width
 - Material/emoji icons and VS Code/light/terminal colors
 - Tab (default), split-pane, or temporary takeover previews and optional custom editor
-- Source Control list/tree view (shared across sidebars)
 - Hidden files, Git decorations, Git footer, and footer hotkeys
 - Auto-open, strict open/close toggle, focus-on-open, and live folder following
 
@@ -207,18 +199,18 @@ folder stays put until that pane changes directory again.
 
 ## Keys
 
-| Explorer / Search | Action | Source Control | Action |
+| Explorer / Search | Action | Git Graph | Action |
 |---|---|---|---|
-| `↑↓` / `jk` | move | `Enter` | stage / unstage file; fold folder |
-| `←→` / `hl` | fold / unfold | `a` / `u` | stage all / none |
-| `Enter` | toggle / preview | `c` | commit message |
-| `Ctrl+P` | quick open | `A` | draft message |
-| `Ctrl+F` | content search | `S` | sync |
-| `.` | hidden files | `o` | open diff |
-| `r` | refresh | `r` | refresh |
-| `m` | context menu | `m` | context menu |
-| `s` | settings | `s` | settings |
-| `b` | hide | `b` | hide |
+| `↑↓` / `jk` | move | `↑↓` / `jk`, PgUp/PgDn | move |
+| `←→` / `hl` | fold / unfold | `Enter` / click | commit details |
+| `Enter` | toggle / preview | `d` / right-click | patch in preview |
+| `Ctrl+P` | quick open | `y` | copy hash |
+| `Ctrl+F` | content search | `b` | branch filter |
+| `.` | hidden files | `/` | search commits |
+| `r` | refresh | `r` | reload |
+| `m` | context menu | Esc | close details / back |
+| `s` | settings | `J`/`K`, `Ctrl+D`/`Ctrl+U` | scroll details |
+| `b` | hide | | |
 | `1` / `2` / `3` / `4` | Usage / Explorer / Git / Search | `1` / `2` / `3` / `4` | change view |
 
 Preview: drag to select (releasing copies, following herdr's `copy_on_select`),

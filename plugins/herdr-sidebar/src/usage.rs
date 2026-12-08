@@ -54,6 +54,9 @@ pub struct Provider {
     pub error: Option<String>,
     /// A calm, dim remark: e.g. the numbers are a few minutes old.
     pub note: Option<String>,
+    /// The account requests are being served from now (Magpie: the newest
+    /// `lastServedAt` among this service's accounts).
+    pub active: bool,
 }
 
 /// Every configured provider, fetched now. Slow (network): run it off the
@@ -311,6 +314,7 @@ fn claude() -> Option<Provider> {
             .map(str::to_string)
     });
     Some(Provider {
+        active: false,
         name: "Claude",
         plan,
         account,
@@ -486,6 +490,7 @@ fn codex_card(
         .and_then(|b| b["email"].as_str())
         .map(str::to_string);
     Provider {
+        active: false,
         name: "Codex",
         plan: body
             .as_ref()
@@ -594,6 +599,7 @@ fn opencode_go() -> Option<Provider> {
         ],
     );
     Some(Provider {
+        active: false,
         name: "OpenCode Go",
         plan: None,
         // Neither the API nor the key file says whose key it is.

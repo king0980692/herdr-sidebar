@@ -109,6 +109,7 @@ pub fn load_config() -> Result<Config, String> {
 
 pub fn unavailable(error: &str) -> Provider {
     Provider {
+        active: false,
         name: "Magpie",
         plan: None,
         account: None,
@@ -170,6 +171,9 @@ struct Card {
     windows: Vec<Quota>,
     note: String,
     read_at: Option<String>,
+    /// When Magpie last routed a request through this account.
+    #[serde(default)]
+    last_served: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snapshot {
@@ -283,6 +287,7 @@ fn parse_cards(body: &[u8]) -> Result<Vec<Card>, String> {
             notes.push("Quota: Unknown".into());
         }
         let read_at = string(v, "readAt").or_else(|| string(&root, "readAt"));
+        let last_served = v["lastServedAt"].as_str().and_then(parse_time);
         result.push(Card {
             name: name.into(),
             plan: string(v, "plan"),
@@ -290,6 +295,7 @@ fn parse_cards(body: &[u8]) -> Result<Vec<Card>, String> {
             windows,
             note: notes.join(" · ").chars().take(512).collect(),
             read_at,
+            last_served,
         });
     }
     result.sort_by_key(|card| match card.name.as_str() {
@@ -345,6 +351,8 @@ fn render(snapshot: &Snapshot, time: i64, status: Option<&str>) -> Vec<Provider>
                 .failed
                 .then(|| "Magpie refresh failed; showing last good quotas".into()),
             note: Some(notes.join(" · ")),
+            active: card.last_served.is_some()
+                && card.last_served == newest_served(&snapshot.cards, &card.name),
         });
     }
     if result.is_empty() {
@@ -355,6 +363,15 @@ fn render(snapshot: &Snapshot, time: i64, status: Option<&str>) -> Vec<Provider>
         }));
     }
     result
+}
+
+/// The newest `lastServedAt` among the cards of one service.
+fn newest_served(cards: &[Card], name: &str) -> Option<i64> {
+    cards
+        .iter()
+        .filter(|card| provider_name(&card.name) == provider_name(name))
+        .filter_map(|card| card.last_served)
+        .max()
 }
 
 fn private_file(path: &Path) -> std::io::Result<File> {
@@ -564,6 +581,31 @@ mod tests {
         }
         assert!(Config::parse(&serde_json::json!({"usage_source":"typo"})).is_err());
         assert_eq!(Config::parse(&serde_json::json!({"usage_source":"native", "magpie_url":"https://dormant.invalid"})).unwrap().usage_source, Source::Native);
+    }
+    #[test]
+    fn the_newest_served_account_of_each_service_is_active() {
+        let cards = parse_cards(
+            br#"{"data":[
+            {"provider":"codex","alias":"a","lastServedAt":"2026-12-08T06:22:21Z","windows":[]},
+            {"provider":"codex","alias":"b","lastServedAt":"2026-12-08T06:30:39Z","windows":[]},
+            {"provider":"codex","alias":"c","windows":[]},
+            {"provider":"claude","alias":"d","lastServedAt":"2026-12-08T06:00:00Z","windows":[]},
+            {"provider":"copilot","alias":"e","windows":[]}
+        ]}"#,
+        )
+        .unwrap();
+        let snapshot = Snapshot {
+            endpoint: DEFAULT_URL.into(),
+            attempted: 0,
+            failed: false,
+            cards,
+        };
+        let active: Vec<_> = render(&snapshot, 0, None)
+            .into_iter()
+            .filter(|p| p.active)
+            .map(|p| p.account.unwrap_or_default())
+            .collect();
+        assert_eq!(active, vec!["d", "b"]);
     }
     fn fixture() -> Vec<Card> {
         parse_cards(br#"{"readAt":"2026-11-16T08:00:00+08:00","cards":[{"provider":"claude","alias":"Work","user":"same@example.test","plan":"Pro","token":"secret","windows":[{"name":"Weekly","used":42,"resetsAt":"2026-11-17T08:00:00+08:00"},{"name":"Image generation","text":"Unknown"}]},{"provider":"claude","alias":"Personal","user":"same@example.test","windows":[{"name":"Daily","remaining":80}]}]}"#).unwrap()

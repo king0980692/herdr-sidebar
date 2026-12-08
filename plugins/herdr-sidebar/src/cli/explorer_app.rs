@@ -6186,8 +6186,10 @@ fn usage_card(
                 .min(content_width / 2)
                 .saturating_add(2)
         };
+        // ` ◀`: the account requests are being served from now.
+        let marker = if provider.active { " ◀" } else { "" };
         let name_width = content_width
-            .saturating_sub(badge_width + usize::from(badge_width > 0))
+            .saturating_sub(badge_width + usize::from(badge_width > 0) + marker.chars().count())
             .max(1);
         let mut account = vec![
             Span::raw(" "),
@@ -6196,6 +6198,12 @@ fn usage_card(
                 Style::default().fg(palette().header_accent).bold(),
             ),
         ];
+        if provider.active {
+            account.push(Span::styled(
+                marker,
+                Style::default().fg(palette().added).bold(),
+            ));
+        }
         if badge_width > 0 && width > 6 {
             account.push(Span::raw(" "));
             account.push(Span::styled(
@@ -6424,6 +6432,7 @@ mod tests {
     fn magpie_account_contexts_and_unknown_notes_survive_narrow_cards() {
         use herdr_sidebar::usage::Provider;
         let personal = Provider {
+            active: false,
             name: "Codex",
             plan: Some("plus".into()),
             account: Some("king 個人 · king0980692@gmail.com".into()),
@@ -6432,6 +6441,7 @@ mod tests {
             note: Some("Magpie · Image generation: Unknown · source data stale".into()),
         };
         let team = Provider {
+            active: false,
             name: "Codex",
             plan: Some("team".into()),
             account: Some("king 組織 · king0980692@gmail.com · Team".into()),
@@ -6468,6 +6478,7 @@ mod tests {
     fn magpie_codex_fold_counts_accounts_without_implying_all_are_drained() {
         use herdr_sidebar::usage::{Provider, Window};
         let personal = Provider {
+            active: false,
             name: "Codex",
             plan: Some("plus".into()),
             account: Some("Personal alias".into()),
@@ -6523,6 +6534,7 @@ mod tests {
     fn long_magpie_plan_cannot_push_usage_percentage_offscreen() {
         use herdr_sidebar::usage::{Provider, Window};
         let provider = Provider {
+            active: false,
             name: "Codex",
             plan: Some("ChatGPT Team Enterprise Workspace".into()),
             account: Some("Team".into()),
@@ -6549,6 +6561,7 @@ mod tests {
     fn compact_magpie_cards_hide_raw_metadata_and_gauge_each_window() {
         use herdr_sidebar::usage::{Provider, Window};
         let provider = Provider {
+            active: false,
             name: "Codex",
             plan: Some("Codex Plus".into()),
             account: Some("leon 個人 · enormous.email.address@example.test".into()),
@@ -6657,6 +6670,7 @@ mod tests {
     fn invalid_usage_stays_unknown_and_tiny_folded_cards_do_not_panic() {
         use herdr_sidebar::usage::{Provider, Window};
         let provider = Provider {
+            active: false,
             name: "Codex",
             plan: Some("Team".into()),
             account: Some("work@example.test".into()),

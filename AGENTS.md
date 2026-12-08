@@ -16,6 +16,8 @@ One herdr plugin, a VS Code-style sidebar for the terminal, as a **self-containe
   Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
   `src/gitgraph.rs`), opened in-process like Usage. Shared pieces (icons, ipc, launch parsing, state, ui helpers, git
   plumbing + `gitdeco` decorations) are lib modules — nothing is copy-mirrored anymore.
+  In dock mode, keep the graph open when `session.viewed` changes the Files root.
+  Prompts and menus still defer root changes because they act on the current folder.
 
 There is deliberately **no root cargo workspace**: `herdr plugin install <owner>/<repo>/<subdir>`
 treats the subdirectory as the plugin root, and each plugin's `herdr-plugin.toml` points at

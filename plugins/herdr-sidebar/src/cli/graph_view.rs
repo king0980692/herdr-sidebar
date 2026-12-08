@@ -344,6 +344,17 @@ impl GraphView {
             .unwrap_or_else(|| self.rows.len().saturating_sub(self.page()))
     }
 
+    /// The commit the bottom panel describes: the one under the mouse,
+    /// else the focused one.
+    fn preview_index(&self) -> Option<usize> {
+        if self.expanded.is_some() {
+            return (self.selected < self.rows.len()).then_some(self.selected);
+        }
+        self.hovered
+            .filter(|&i| i < self.rows.len())
+            .or((self.selected < self.rows.len()).then_some(self.selected))
+    }
+
     fn selected_row(&self) -> Option<&GraphRow> {
         self.rows.get(self.selected)
     }
@@ -678,14 +689,22 @@ impl GraphView {
         }
         let title = Rect::new(area.x, area.y, area.width, 1);
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-        // The strip: two rows (rule + hash · author · age) when there is
-        // room, or most of the pane while expanded.
+        // The message sits below the graph: the previewed commit's refs,
+        // subject and hash · author · age, or most of the pane expanded.
+        let preview = self.preview_index().map_or(0, |i| {
+            preview_lines(
+                &self.rows[i],
+                usize::from(body.width).saturating_sub(2),
+                now(),
+            )
+            .len() as u16
+        });
         let strip_height = if self.expanded.is_some() {
             (body.height * 3 / 5)
                 .max(6)
                 .min(body.height.saturating_sub(4))
-        } else if body.height >= 12 {
-            2
+        } else if body.height >= 10 && preview > 0 {
+            (preview + 1).min(body.height / 3)
         } else {
             0
         };
@@ -711,16 +730,17 @@ impl GraphView {
 
         let width = usize::from(list.width.saturating_sub(1));
         let height = usize::from(list.height);
-        let lanes_from = |scroll: usize| {
-            self.rows[scroll.min(self.rows.len() - 1)..(scroll + height).min(self.rows.len())]
-                .iter()
-                .map(|r| r.cells.len().max(r.below.len()))
-                .max()
-                .unwrap_or(1)
-                .clamp(1, lane_cap(width))
-        };
-        let room = |lanes: usize| text_room(width, lanes);
-        let rows_of = |i: usize, lanes: usize| commit_height(&self.rows[i], room(lanes));
+        // One lane count for the whole history, so the centered graph
+        // never shifts sideways while scrolling.
+        let lanes = self
+            .rows
+            .iter()
+            .map(|r| r.cells.len().max(r.below.len()))
+            .max()
+            .unwrap_or(1)
+            .clamp(1, lane_cap(width));
+        let rows_of = |_: usize, _: usize| usize::from(ROW_HEIGHT);
+        let lanes_from = |_: usize| lanes;
         if self.snap {
             if self.selected < self.scroll {
                 self.scroll = self.selected;
@@ -747,8 +767,6 @@ impl GraphView {
         self.max_scroll_cache = Some(first);
         self.scroll = self.scroll.min(first);
 
-        let lanes = lanes_from(self.scroll);
-        let now = now();
         let matched: HashSet<usize> = self.search.matches.iter().copied().collect();
         let mut lines = Vec::with_capacity(height);
         self.drawn.clear();
@@ -762,11 +780,11 @@ impl GraphView {
             let look = RowLook {
                 lanes,
                 width,
+                offset: graph_offset(width, lanes),
                 boundary: self.boundary.get(index).copied().unwrap_or(false),
                 selected: index == self.selected,
                 hovered: self.hovered == Some(index),
                 matched: matched.contains(&index),
-                now,
             };
             let start = lines.len();
             lines.extend(
@@ -844,7 +862,7 @@ impl GraphView {
         if area.height == 0 {
             return;
         }
-        let Some(row) = self.rows.get(self.selected) else {
+        let Some(row) = self.preview_index().map(|i| &self.rows[i]) else {
             return;
         };
         let colors = palette();
@@ -853,8 +871,17 @@ impl GraphView {
             Style::default().fg(colors.accent).dim(),
         );
         let Some(expanded) = &mut self.expanded else {
-            let meta = meta_line(row, now(), usize::from(area.width).saturating_sub(1));
-            frame.render_widget(Paragraph::new(vec![rule, meta]), area);
+            let mut lines = vec![rule];
+            lines.extend(
+                preview_lines(row, usize::from(area.width).saturating_sub(2), now())
+                    .into_iter()
+                    .map(|line| {
+                        let mut spans = vec![Span::raw(" ")];
+                        spans.extend(line.spans);
+                        Line::from(spans).style(line.style)
+                    }),
+            );
+            frame.render_widget(Paragraph::new(lines), area);
             return;
         };
         let mut lines = vec![rule];
@@ -934,11 +961,15 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// At most this many lanes: three fifths of the row (half under 32
-/// columns, where the words need the room), two cells each.
+/// At most this many lanes: the graph has the whole width, two cells
+/// a lane.
 fn lane_cap(width: usize) -> usize {
-    let cells = if width < 32 { width / 2 } else { width * 3 / 5 };
-    cells.div_ceil(2).clamp(2, 24)
+    width.div_ceil(2).clamp(1, 40)
+}
+
+/// Blank columns left of a centered graph of `lanes` lanes.
+fn graph_offset(width: usize, lanes: usize) -> usize {
+    width.saturating_sub(lanes * 2 - 1) / 2
 }
 
 fn lane_color(index: u8) -> Color {
@@ -1064,17 +1095,13 @@ struct RowLook {
     lanes: usize,
     /// Columns for the row (the scrollbar column excluded).
     width: usize,
+    /// Blank columns before the graph, which centers it.
+    offset: usize,
     boundary: bool,
-    /// The focused commit: its node is filled, its words stand out.
+    /// The focused commit: its node is filled.
     selected: bool,
     hovered: bool,
     matched: bool,
-    now: i64,
-}
-
-/// Columns left for refs and the subject beside `lanes` lanes.
-fn text_room(width: usize, lanes: usize) -> usize {
-    width.saturating_sub(1 + lanes * 2 - 1 + 1)
 }
 
 /// The subject wrapped to `room` columns: at most [`MAX_SUBJECT_LINES`]
@@ -1089,18 +1116,12 @@ fn subject_lines(subject: &str, room: usize) -> Vec<String> {
     lines
 }
 
-/// Terminal rows one commit takes.
-fn commit_height(row: &GraphRow, room: usize) -> usize {
-    1 + subject_lines(&row.commit.subject, room).len()
-}
-
-/// The node row, then the subject wrapped beside the lanes running on;
-/// every line exactly `look.width` columns.
+/// The graph alone, centered: the node row, then the lanes running on
+/// below it. Every line is exactly `look.width` columns; the words go to
+/// the panel under the graph.
 fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
-    let colors = palette();
-    let head = is_head(row);
     let mut node_cells = row.clipped_cells(look.lanes);
-    if head {
+    if is_head(row) {
         for cell in &mut node_cells {
             if is_node(cell.ch) {
                 cell.ch = HEAD_NODE;
@@ -1122,88 +1143,62 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
             };
         }
     }
-    let graph_width = look.lanes * 2 - 1;
-    // ▌ marks the selection by shape too, not only by its background.
-    let gutter = || Span::raw(" ");
-    let text_room = text_room(look.width, look.lanes);
-    debug_assert_eq!(look.width.saturating_sub(graph_width + 2), text_room);
-
-    // Row 1: node, refs, and the hash (40+) with age and author (60+).
-    let mut first = vec![gutter()];
     let node_color = node_cells
         .iter()
         .find(|c| is_node(c.ch))
-        .map_or(colors.accent, |c| lane_color(c.color));
-    first.extend(
-        graph_spans(&widen(&node_cells, look.lanes))
-            .into_iter()
-            .map(|span| {
-                // The focused node is filled with its lane's color: shape and
-                // brightness change, not only a hue.
-                if look.selected && span.content.chars().any(is_node) {
-                    Span::styled(
-                        span.content,
-                        Style::default()
-                            .fg(node_color)
-                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-                    )
-                } else if look.hovered && span.content.chars().any(is_node) {
-                    Span::styled(
-                        span.content,
-                        Style::default()
-                            .fg(node_color)
-                            .add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
-                    )
-                } else {
-                    span
-                }
-            }),
-    );
-    first.push(Span::raw(" "));
-    let right = if look.width >= 60 {
-        let age = gitgraph::relative_age(row.commit.timestamp, look.now);
-        let author = truncate(&row.commit.author, 14);
-        format!("{author} · {age}  {}", row.short_hash())
-    } else if look.width >= 40 {
-        row.short_hash().to_string()
-    } else {
-        String::new()
-    };
-    let right = if right.width() + 8 <= text_room {
-        right
-    } else {
-        String::new()
-    };
-    let ref_room = text_room.saturating_sub(right.width() + usize::from(!right.is_empty()));
-    let (ref_spans, ref_width) = ref_pills(&row.commit.refs, ref_room, look.width < 40);
-    first.extend(ref_spans);
-    first.push(Span::raw(
-        " ".repeat(text_room.saturating_sub(ref_width + right.width())),
-    ));
-    first.push(Span::raw(right).dim());
-
-    // Then the lanes running on, and the subject wrapped beside them.
-    let subject_style = if look.selected {
-        Style::default().fg(node_color).add_modifier(Modifier::BOLD)
+        .map_or(palette().accent, |c| lane_color(c.color));
+    let node_style = if look.selected {
+        // Filled with its lane's color: shape and brightness change.
+        Some(
+            Style::default()
+                .fg(node_color)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        )
     } else if look.matched {
-        Style::default()
-            .fg(colors.accent)
-            .add_modifier(Modifier::UNDERLINED)
+        Some(
+            Style::default()
+                .fg(palette().accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )
     } else if look.hovered {
-        Style::default().add_modifier(Modifier::UNDERLINED)
+        Some(
+            Style::default()
+                .fg(node_color)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )
     } else {
-        Style::default()
+        None
     };
-    let mut lines = vec![Line::from(first)];
-    for text in subject_lines(&row.commit.subject, text_room) {
-        let mut spans = vec![gutter()];
-        spans.extend(graph_spans(&widen(&below, look.lanes)));
-        spans.push(Span::raw(" "));
-        let used = text.width();
-        spans.push(Span::styled(text, subject_style));
-        spans.push(Span::raw(" ".repeat(text_room.saturating_sub(used))));
+    let graph_width = look.lanes * 2 - 1;
+    let line = |cells: &[GraphCell], restyle: bool| {
+        let mut spans = vec![Span::raw(" ".repeat(look.offset))];
+        spans.extend(graph_spans(&widen(cells, look.lanes)).into_iter().map(
+            |span| match node_style {
+                Some(style) if restyle && span.content.chars().any(is_node) => {
+                    Span::styled(span.content, style)
+                }
+                _ => span,
+            },
+        ));
+        spans.push(Span::raw(
+            " ".repeat(look.width.saturating_sub(look.offset + graph_width)),
+        ));
+        Line::from(spans)
+    };
+    vec![line(&node_cells, true), line(&below, false)]
+}
+
+/// The panel under the graph: refs, the subject, then hash · author · age.
+fn preview_lines(row: &GraphRow, width: usize, now: i64) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if !row.commit.refs.is_empty() {
+        let (spans, _) = ref_pills(&row.commit.refs, width, false);
         lines.push(Line::from(spans));
     }
+    for text in subject_lines(&row.commit.subject, width) {
+        lines.push(Line::raw(text).bold());
+    }
+    lines.push(meta_line(row, now, width));
     lines
 }
 
@@ -1266,7 +1261,6 @@ fn meta_line(row: &GraphRow, now: i64, width: usize) -> Line<'static> {
     let author_room = width.saturating_sub(hash.width() + age.width() + 7);
     let author = truncate(&row.commit.author, author_room);
     Line::from(vec![
-        Span::raw(" "),
         Span::styled(hash, Style::default().fg(colors.modified).bold()),
         Span::raw(" · ").dim(),
         Span::raw(author),
@@ -1471,11 +1465,11 @@ mod tests {
         RowLook {
             lanes,
             width,
+            offset: graph_offset(width, lanes),
             boundary: false,
             selected: false,
             hovered: false,
             matched: false,
-            now: 0,
         }
     }
 
@@ -1488,7 +1482,12 @@ mod tests {
                     .map(text)
                     .collect::<Vec<_>>()
             })
-            .map(|line| line.chars().skip(1).take(lanes * 2 - 1).collect::<String>())
+            .map(|line| {
+                line.chars()
+                    .skip(graph_offset(30, lanes))
+                    .take(lanes * 2 - 1)
+                    .collect::<String>()
+            })
             .map(|line| line.trim_end().to_string())
             .collect()
     }
@@ -1549,32 +1548,27 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_dock_wraps_the_subject_instead_of_hiding_it() {
+    fn the_panel_below_wraps_the_subject_and_never_overflows() {
         let mut commit = node("w", &[]);
         commit.subject = "Fix slow timeout handling on flaky networks".into();
+        commit.refs = vec!["HEAD -> main".into(), "origin/main".into()];
         let rows = layout_graph(vec![commit]);
-        let lines = commit_lines(&rows[0], &look(1, 20));
-        let words: String = lines[1..]
-            .iter()
-            .map(|l| {
-                text(l)
-                    .chars()
-                    .skip(3)
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(words, "Fix slow timeout handling on flaky networks");
-        assert!(lines.iter().all(|l| text(l).width() == 20));
+        let lines = preview_lines(&rows[0], 18, 0);
+        assert_eq!(text(&lines[0]), "main origin/main");
+        let words: Vec<String> = lines[1..lines.len() - 1].iter().map(text).collect();
+        assert_eq!(
+            words.join(" "),
+            "Fix slow timeout handling on flaky networks"
+        );
+        assert!(lines.iter().all(|l| text(l).width() <= 18), "{lines:?}");
+        assert!(text(lines.last().unwrap()).starts_with("w000000"));
         // Very long subjects stop at three rows and say so.
         let mut long = node("l", &[]);
         long.subject = "word ".repeat(40);
         let rows = layout_graph(vec![long]);
-        let lines = commit_lines(&rows[0], &look(1, 20));
-        assert_eq!(lines.len(), 1 + MAX_SUBJECT_LINES);
-        assert!(text(&lines[MAX_SUBJECT_LINES]).contains('…'));
+        let lines = preview_lines(&rows[0], 18, 0);
+        assert_eq!(lines.len(), MAX_SUBJECT_LINES + 1);
+        assert!(text(&lines[MAX_SUBJECT_LINES - 1]).contains('…'));
     }
 
     #[test]
@@ -1593,22 +1587,25 @@ mod tests {
     }
 
     #[test]
-    fn wide_rows_add_hash_then_author_and_age() {
-        let rows = layout_graph(vec![node("abcdef1", &[])]);
-        let narrow = commit_lines(&rows[0], &look(1, 32)).remove(0);
-        assert!(!text(&narrow).contains("abcdef1"));
-        let mid = commit_lines(&rows[0], &look(1, 44)).remove(0);
-        assert!(text(&mid).trim_end().ends_with("abcdef1"));
-        let wide = commit_lines(&rows[0], &look(1, 70)).remove(0);
-        assert!(text(&wide).contains("A · now"), "{:?}", text(&wide));
+    fn the_graph_is_centered_and_holds_only_lanes() {
+        let rows = layout_graph(vec![node("a", &[])]);
+        let first = text(&commit_lines(&rows[0], &look(1, 31)).remove(0));
+        assert_eq!(first.find('●'), Some(15));
+        assert_eq!(first.trim(), "●");
+        let rows = layout_graph(vec![
+            node("m", &["a", "b"]),
+            node("b", &["a"]),
+            node("a", &[]),
+        ]);
+        let first = text(&commit_lines(&rows[0], &look(2, 31)).remove(0));
+        assert_eq!(first.find('●'), Some(14), "{first:?}");
     }
 
     #[test]
-    fn lanes_keep_most_of_a_narrow_dock() {
-        assert_eq!(lane_cap(20), 5);
-        assert_eq!(lane_cap(31), 8);
-        assert_eq!(lane_cap(40), 12);
-        assert_eq!(lane_cap(200), 24);
+    fn lanes_may_use_the_whole_width() {
+        assert_eq!(lane_cap(19), 10);
+        assert_eq!(lane_cap(31), 16);
+        assert_eq!(lane_cap(200), 40);
     }
 
     fn loaded_view(commits: usize) -> GraphView {

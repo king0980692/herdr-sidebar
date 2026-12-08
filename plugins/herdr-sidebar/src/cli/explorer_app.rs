@@ -1004,7 +1004,7 @@ impl App {
             return false;
         }
         // Not under a prompt or a menu: they act on the root shown.
-        if self.overlay.is_some() || self.picking.is_some() {
+        if !matches!(self.overlay, None | Some(Overlay::GitGraph(_))) || self.picking.is_some() {
             return true;
         }
         let root = self.tree.root_path();
@@ -1021,8 +1021,7 @@ impl App {
         };
         // Changed in herdr's settings page: start afresh with them.
         if settings_changed {
-            let follower = std::rc::Rc::clone(&self.cwd_follower);
-            *self = App::new(root.clone(), follower);
+            self.rebuild_at_root(root);
         }
         let Some(step) = step else { return true };
         if let (Some(pane), Some(ctl)) = (step.anchor_pane, self.pane_ctl.as_mut()) {
@@ -3565,12 +3564,20 @@ impl App {
         if manual && self.sidebar_state.follow_cwd {
             self.cwd_follower.borrow_mut().mark_manual_folder();
         }
-        let cwd_follower = std::rc::Rc::clone(&self.cwd_follower);
-        *self = App::new(root, cwd_follower);
+        self.rebuild_at_root(root);
         // Only confirm an explicit folder change; an automatic cwd-follow
         // re-root must not pop an unprompted "folder: …" notice.
         if manual {
             self.notice = Some(format!("folder: {}", self.tree.root_name()));
+        }
+    }
+
+    fn rebuild_at_root(&mut self, root: PathBuf) {
+        let graph_open = matches!(self.overlay, Some(Overlay::GitGraph(_)));
+        let cwd_follower = std::rc::Rc::clone(&self.cwd_follower);
+        *self = App::new(root, cwd_follower);
+        if graph_open {
+            self.open_git_graph();
         }
     }
 

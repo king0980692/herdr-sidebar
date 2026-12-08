@@ -18,21 +18,6 @@ pub const LANE_PALETTE_SIZE: u8 = 8;
 const EMPTY: char = ' ';
 const PIPE: char = '│';
 const COMMIT: char = '●';
-const HORIZ: char = '─';
-/// A merge arm turning down into a new lane, right or left of the commit.
-const ARM_RIGHT: char = '╮';
-const ARM_LEFT: char = '╭';
-/// A merge arm joining a lane that continues, right or left of the commit.
-const JOIN_RIGHT: char = '┤';
-const JOIN_LEFT: char = '├';
-/// A side lane ending in this row's commit, from the right or the left.
-const END_RIGHT: char = '╯';
-const END_LEFT: char = '╰';
-/// A side lane ending under the arm of another.
-const END_UNDER: char = '┴';
-/// An arm crossing a lane that passes straight down.
-const CROSS: char = '┼';
-/// The graph is cut here: more lanes than fit.
 pub const OVERFLOW: char = '…';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +40,8 @@ pub struct GraphCell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphRow {
     pub cells: Vec<GraphCell>,
+    /// The lanes that carry on below this commit, toward the next row.
+    pub below: Vec<GraphCell>,
     pub commit: CommitNode,
 }
 
@@ -167,12 +154,18 @@ pub fn parse_log(raw: &str) -> Vec<CommitNode> {
             hash: hash.to_string(),
             parents: parents.split_whitespace().map(str::to_string).collect(),
             refs: parse_refs(refs),
-            subject: subject.trim().to_string(),
-            author: author.trim().to_string(),
+            subject: sanitize(subject.trim()),
+            author: sanitize(author.trim()),
             timestamp: timestamp.trim().parse().unwrap_or(0),
         });
     }
     commits
+}
+
+/// Commit text with terminal control characters (escape sequences, BEL, …)
+/// removed, so a hostile subject cannot restyle or move the cursor.
+pub fn sanitize(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn parse_refs(raw: &str) -> Vec<String> {
@@ -182,7 +175,7 @@ fn parse_refs(raw: &str) -> Vec<String> {
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(sanitize)
         .collect()
 }
 
@@ -196,180 +189,184 @@ pub fn layout_graph(commits: Vec<CommitNode>) -> Vec<GraphRow> {
     // Each live lane: the commit it is heading for, and its color.
     let mut lanes: Vec<Option<(usize, u8)>> = Vec::new();
     let mut next_color: u8 = 0;
-    let mut layouts: Vec<Vec<GraphCell>> = Vec::with_capacity(commits.len());
+    let mut layouts = Vec::with_capacity(commits.len());
+    let mut belows = Vec::with_capacity(commits.len());
 
     for (idx, commit) in commits.iter().enumerate() {
-        let mut incoming: Vec<usize> = lanes
+        let incoming: Vec<usize> = lanes
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| matches!(slot, Some((t, _)) if *t == idx).then_some(i))
             .collect();
-        let lane = match incoming.first() {
-            Some(&first) => first,
-            None => {
-                let free = lanes.iter().position(Option::is_none).unwrap_or_else(|| {
-                    lanes.push(None);
-                    lanes.len() - 1
-                });
-                incoming.push(free);
-                free
-            }
-        };
+        let lane = incoming.first().copied().unwrap_or_else(|| {
+            lanes
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(lanes.len())
+        });
+        if lanes.len() <= lane {
+            lanes.resize(lane + 1, None);
+        }
         let commit_color = lanes[lane]
             .map(|(_, c)| c)
             .unwrap_or_else(|| alloc_color(&mut next_color));
+        let before = lanes.clone();
 
-        let mut glyphs = vec![
-            GraphCell {
-                ch: EMPTY,
-                color: 0
-            };
-            lanes.len()
-        ];
-        for (i, slot) in lanes.iter().enumerate() {
-            if let Some((_, color)) = slot
-                && i != lane
-                && !incoming.contains(&i)
-            {
-                glyphs[i] = GraphCell {
-                    ch: PIPE,
-                    color: *color,
-                };
-            }
-        }
-
-        // Side lanes that also end here join into the commit.
-        if incoming.len() > 1 {
-            let lo = incoming.iter().copied().min().unwrap_or(lane);
-            let hi = incoming.iter().copied().max().unwrap_or(lane);
-            for (i, glyph) in glyphs.iter_mut().enumerate().take(hi + 1).skip(lo) {
-                if i == lane {
-                    continue;
-                }
-                if incoming.contains(&i) {
-                    let color = lanes[i].map_or(commit_color, |(_, c)| c);
-                    let ch = if i == hi && i > lane {
-                        END_RIGHT
-                    } else if i == lo && i < lane {
-                        END_LEFT
-                    } else {
-                        END_UNDER
-                    };
-                    *glyph = GraphCell { ch, color };
-                } else if glyph.ch == EMPTY {
-                    *glyph = GraphCell {
-                        ch: HORIZ,
-                        color: commit_color,
-                    };
-                } else if glyph.ch == PIPE {
-                    glyph.ch = CROSS;
-                }
-            }
-        }
-
-        // Lanes the parents continue in after this row.
-        let mut parent_lanes: Vec<(usize, u8)> = Vec::new();
+        // The lanes this commit's parents continue in.
+        let mut parent_lanes: Vec<(usize, usize, u8)> = Vec::new();
         for (pi, parent) in commit.parents.iter().enumerate() {
-            if !index.contains_key(parent.as_str()) {
+            let Some(&target) = index.get(parent.as_str()) else {
                 continue;
-            }
-            if pi == 0 {
-                parent_lanes.push((lane, commit_color));
-                continue;
-            }
-            // A parent another lane already heads for keeps that lane.
-            let existing = lanes.iter().enumerate().find_map(|(i, slot)| {
-                matches!(slot, Some((t, _)) if Some(t) == index.get(parent.as_str()))
-                    .then_some(i)
-                    .filter(|i| !incoming.contains(i))
-            });
-            let pl = existing
-                .or_else(|| incoming.iter().copied().find(|&i| i != lane))
-                .or_else(|| {
-                    lanes.iter().enumerate().position(|(i, l)| {
-                        l.is_none() && i != lane && !parent_lanes.iter().any(|(p, _)| *p == i)
-                    })
-                })
-                .unwrap_or_else(|| {
-                    lanes.push(None);
-                    lanes.len() - 1
-                });
-            while glyphs.len() <= pl {
-                glyphs.push(GraphCell {
-                    ch: EMPTY,
-                    color: 0,
-                });
-            }
-            let color = match existing {
-                Some(i) => lanes[i].map_or(commit_color, |(_, c)| c),
-                None => alloc_color(&mut next_color),
             };
-            parent_lanes.push((pl, color));
+            if pi == 0 {
+                parent_lanes.push((lane, target, commit_color));
+                continue;
+            }
+            let taken = |i: usize, pl: &[(usize, usize, u8)]| {
+                i == lane || pl.iter().any(|(l, _, _)| *l == i)
+            };
+            // A lane already heading for this parent, passing by.
+            let existing = before.iter().enumerate().position(|(i, slot)| {
+                matches!(slot, Some((t, _)) if *t == target)
+                    && !incoming.contains(&i)
+                    && !taken(i, &parent_lanes)
+            });
+            let (pl, color) = match existing {
+                Some(i) => (i, before[i].map_or(commit_color, |(_, c)| c)),
+                None => {
+                    // A side lane ending here, else a free lane, else a new one.
+                    let free = incoming
+                        .iter()
+                        .copied()
+                        .find(|&i| !taken(i, &parent_lanes))
+                        .or_else(|| {
+                            (0..lanes.len()).find(|&i| {
+                                lanes[i].is_none()
+                                    && !incoming.contains(&i)
+                                    && !taken(i, &parent_lanes)
+                            })
+                        })
+                        .unwrap_or_else(|| lanes.len().max(lane + 1));
+                    (free, alloc_color(&mut next_color))
+                }
+            };
+            if lanes.len() <= pl {
+                lanes.resize(pl + 1, None);
+            }
+            parent_lanes.push((pl, target, color));
         }
 
-        // Merge arms out to the other parents' lanes.
-        if parent_lanes.len() > 1 {
-            let lo = parent_lanes.iter().map(|(l, _)| *l).min().unwrap_or(lane);
-            let hi = parent_lanes.iter().map(|(l, _)| *l).max().unwrap_or(lane);
-            for (i, glyph) in glyphs.iter_mut().enumerate().take(hi + 1).skip(lo) {
-                if i == lane {
-                    continue;
-                }
-                if let Some(&(_, color)) = parent_lanes.iter().find(|(l, _)| *l == i) {
-                    let continuing = glyph.ch == PIPE;
-                    let ch = match (i > lane, continuing) {
-                        (true, true) => JOIN_RIGHT,
-                        (true, false) => ARM_RIGHT,
-                        (false, true) => JOIN_LEFT,
-                        (false, false) => ARM_LEFT,
-                    };
-                    *glyph = GraphCell { ch, color };
-                } else if glyph.ch == EMPTY {
-                    *glyph = GraphCell {
-                        ch: HORIZ,
-                        color: commit_color,
-                    };
-                } else if glyph.ch == PIPE {
-                    glyph.ch = CROSS;
-                }
-            }
+        // The lanes after this row.
+        for &i in &incoming {
+            lanes[i] = None;
         }
-        glyphs[lane] = GraphCell {
-            ch: COMMIT,
-            color: commit_color,
-        };
+        for &(pl, target, color) in &parent_lanes {
+            lanes[pl] = Some((target, color));
+        }
+
+        // Lanes joined to the commit by a horizontal line this row.
+        let joined: Vec<usize> = incoming
+            .iter()
+            .copied()
+            .chain(parent_lanes.iter().map(|(l, _, _)| *l))
+            .filter(|&i| i != lane)
+            .collect();
+        let lo = joined.iter().copied().min().unwrap_or(lane).min(lane);
+        let hi = joined.iter().copied().max().unwrap_or(lane).max(lane);
+        let width = before.len().max(lanes.len());
+        let mut glyphs = Vec::with_capacity(width);
+        for i in 0..width {
+            if i == lane {
+                glyphs.push(GraphCell {
+                    ch: COMMIT,
+                    color: commit_color,
+                });
+                continue;
+            }
+            let was = before.get(i).copied().flatten();
+            let now = lanes.get(i).copied().flatten();
+            // A lane passing straight through, not joined, keeps its line.
+            let passing = was.is_some() && now.is_some() && !joined.contains(&i);
+            let up = was.is_some();
+            let down = now.is_some();
+            let between = i >= lo && i <= hi;
+            let toward = between;
+            let away = if i < lane {
+                joined.iter().any(|&j| j < i)
+            } else {
+                joined.iter().any(|&j| j > i)
+            };
+            let (left, right) = match (toward, i < lane) {
+                (false, _) => (false, false),
+                (true, true) => (away, true),
+                (true, false) => (true, away),
+            };
+            let ch = if passing && !between {
+                PIPE
+            } else {
+                box_glyph(up, down, left, right)
+            };
+            let color = if joined.contains(&i) {
+                now.or(was).map_or(commit_color, |(_, c)| c)
+            } else if up || down {
+                was.or(now).map_or(commit_color, |(_, c)| c)
+            } else {
+                commit_color
+            };
+            glyphs.push(GraphCell { ch, color });
+        }
         while glyphs.last().is_some_and(|g| g.ch == EMPTY) {
             glyphs.pop();
         }
         layouts.push(glyphs);
 
-        for &i in &incoming {
-            if let Some(slot) = lanes.get_mut(i) {
-                *slot = None;
-            }
-        }
-        let mut targets = commit
-            .parents
-            .iter()
-            .filter_map(|p| index.get(p.as_str()).copied());
-        for &(pl, color) in &parent_lanes {
-            if let Some(target) = targets.next() {
-                while lanes.len() <= pl {
-                    lanes.push(None);
-                }
-                lanes[pl] = Some((target, color));
-            }
-        }
         while lanes.last().is_some_and(Option::is_none) {
             lanes.pop();
         }
+        belows.push(
+            lanes
+                .iter()
+                .map(|slot| match slot {
+                    Some((_, color)) => GraphCell {
+                        ch: PIPE,
+                        color: *color,
+                    },
+                    None => GraphCell {
+                        ch: EMPTY,
+                        color: 0,
+                    },
+                })
+                .collect(),
+        );
     }
 
     commits
         .into_iter()
-        .zip(layouts)
-        .map(|(commit, cells)| GraphRow { cells, commit })
+        .zip(layouts.into_iter().zip(belows))
+        .map(|(commit, (cells, below))| GraphRow {
+            cells,
+            below,
+            commit,
+        })
         .collect()
+}
+
+/// The box-drawing character joining the given sides of a cell.
+fn box_glyph(up: bool, down: bool, left: bool, right: bool) -> char {
+    match (up, down, left, right) {
+        (false, false, false, false) => EMPTY,
+        (_, _, false, false) => PIPE,
+        (false, false, _, _) => '─',
+        (true, false, true, false) => '╯',
+        (true, false, false, true) => '╰',
+        (false, true, true, false) => '╮',
+        (false, true, false, true) => '╭',
+        (true, true, true, false) => '┤',
+        (true, true, false, true) => '├',
+        (true, false, true, true) => '┴',
+        (false, true, true, true) => '┬',
+        (true, true, true, true) => '┼',
+    }
 }
 
 fn alloc_color(next: &mut u8) -> u8 {
@@ -642,6 +639,36 @@ mod tests {
     }
 
     #[test]
+    fn an_octopus_merge_gives_every_parent_its_own_lane() {
+        let rows = graph(vec![
+            node("o", &["m", "a", "b", "c"]),
+            node("c", &["m"]),
+            node("b", &["m"]),
+            node("a", &["m"]),
+            node("m", &[]),
+        ]);
+        assert_eq!(rows[0], "●┬┬╮", "{rows:?}");
+        assert_eq!(rows[4], "●┴┴╯", "{rows:?}");
+        assert!(
+            rows[1..4].iter().all(|r| r.chars().count() == 4),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_lane_ending_and_starting_at_one_commit_runs_through() {
+        // `x` ends side lane 1 (from `t`) and opens a new parent there.
+        let rows = graph(vec![
+            node("t", &["x"]),
+            node("y", &["x"]),
+            node("x", &["p", "q"]),
+            node("q", &["p"]),
+            node("p", &[]),
+        ]);
+        assert_eq!(rows[2], "●┤", "{rows:?}");
+    }
+
+    #[test]
     fn lanes_of_a_merge_get_distinct_colors() {
         let rows = layout_graph(vec![
             node("m", &["a", "b"]),
@@ -680,6 +707,7 @@ mod tests {
                 .chars()
                 .map(|ch| GraphCell { ch, color: 3 })
                 .collect(),
+            below: Vec::new(),
             commit: node("x", &[]),
         };
         let clipped: String = row.clipped_cells(3).iter().map(|c| c.ch).collect();
@@ -691,6 +719,7 @@ mod tests {
                 .chars()
                 .map(|ch| GraphCell { ch, color: 1 })
                 .collect(),
+            below: Vec::new(),
             commit: node("x", &[]),
         };
         let clipped: String = row.clipped_cells(3).iter().map(|c| c.ch).collect();
@@ -716,11 +745,39 @@ mod tests {
         commit.refs = vec!["origin/main".into()];
         let row = GraphRow {
             cells: Vec::new(),
+            below: Vec::new(),
             commit,
         };
         assert!(matches_query(&row, "lane jorge"));
         assert!(matches_query(&row, "ABC12 origin"));
         assert!(!matches_query(&row, "lane nobody"));
+    }
+
+    #[test]
+    fn the_row_below_carries_every_open_lane() {
+        let rows = layout_graph(vec![
+            node("m", &["a", "b"]),
+            node("b", &["r"]),
+            node("a", &["r"]),
+            node("r", &[]),
+        ]);
+        let below: Vec<String> = rows
+            .iter()
+            .map(|r| r.below.iter().map(|c| c.ch).collect())
+            .collect();
+        assert_eq!(below, vec!["││", "││", "││", ""]);
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_screen() {
+        let raw = concat!(
+            "abc\0\0(HEAD -> ma\x1b[2Jin)\0Fix \x1b[31mred\x07\0Al\x1bice\0",
+            "1\0"
+        );
+        let commit = &parse_log(raw)[0];
+        assert_eq!(commit.subject, "Fix [31mred");
+        assert_eq!(commit.author, "Alice");
+        assert_eq!(commit.refs, vec!["HEAD -> ma[2Jin"]);
     }
 
     #[test]

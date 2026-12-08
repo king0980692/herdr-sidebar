@@ -19,6 +19,7 @@ pub mod find;
 pub mod fontsetup;
 pub mod git;
 pub mod gitdeco;
+pub mod gitgraph;
 pub mod host;
 pub mod icons;
 pub mod ipc;

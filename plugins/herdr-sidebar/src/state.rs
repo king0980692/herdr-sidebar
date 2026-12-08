@@ -99,10 +99,6 @@ pub enum Exit {
     QuickOpen,
     /// Switch to Explorer and open its Usage view.
     Usage,
-    /// Hand the terminal to Git Graph; come back to Usage if `usage`.
-    GitGraph {
-        usage: bool,
-    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

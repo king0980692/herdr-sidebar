@@ -8,7 +8,7 @@
 //! `--*` stdin→stdout helpers expose the unit-tested launch calculations.
 
 mod explorer_app;
-mod git_graph;
+mod graph_view;
 
 use std::cell::RefCell;
 use std::io::Read;
@@ -347,7 +347,6 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
         && persisted.merged
         && persisted.active == View::Explorer
         && persisted.usage_active;
-    let mut notice_on_open: Option<String> = None;
     let result = loop {
         let exit = match view {
             View::Explorer => run_explorer(
@@ -357,10 +356,18 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
                 std::mem::take(&mut search_on_open),
                 std::mem::take(&mut quick_open_on_open),
                 std::mem::take(&mut usage_on_open),
-                std::mem::take(&mut notice_on_open),
+                false,
             ),
-            // Source Control is Git Graph, a program of its own.
-            View::SourceControl => Ok(Exit::GitGraph { usage: false }),
+            // Source Control is the commit graph, inside the explorer.
+            View::SourceControl => run_explorer(
+                &mut terminal,
+                Rc::clone(&cwd_follower),
+                &mut roots,
+                None,
+                false,
+                false,
+                true,
+            ),
         };
         match exit {
             Ok(Exit::Quit) => {
@@ -382,13 +389,6 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
             Ok(Exit::Usage) => {
                 view = View::Explorer;
                 usage_on_open = true;
-            }
-            Ok(Exit::GitGraph { usage }) => {
-                if let Err(error) = git_graph::run(&mut terminal, &roots.root) {
-                    notice_on_open = Some(error);
-                }
-                view = View::Explorer;
-                usage_on_open = usage;
             }
             Err(e) => {
                 roots.flush();
@@ -602,11 +602,11 @@ fn run_explorer(
     search_on_open: Option<bool>,
     quick_open_on_open: bool,
     usage_on_open: bool,
-    notice_on_open: Option<String>,
+    graph_on_open: bool,
 ) -> std::io::Result<Exit> {
     let mut app = explorer_app::App::new(roots.root.clone(), cwd_follower);
-    if let Some(notice) = notice_on_open {
-        app.set_notice(notice);
+    if graph_on_open {
+        app.open_git_graph();
     }
     if let Some(focus_query) = search_on_open {
         app.open_content_search(focus_query);
@@ -644,9 +644,6 @@ fn run_explorer(
                 }
                 return Ok(exit);
             }
-        }
-        if let Some(usage) = app.take_graph_request() {
-            return Ok(Exit::GitGraph { usage });
         }
         app.heartbeat();
         app.poll_picker();

@@ -230,6 +230,8 @@ const FIND_LIMIT: usize = 200;
 /// A modal layered over the tree: the context menu, a name prompt, or a
 /// delete confirmation. While one is open it owns keyboard and mouse input.
 enum Overlay {
+    /// The Source Control activity: the commit graph.
+    GitGraph(Box<super::graph_view::GraphView>),
     BranchPicker(BranchPicker),
     Menu {
         /// Click position the popup anchors to.
@@ -399,8 +401,6 @@ pub struct App {
     suspended_search: Option<Overlay>,
     /// Transient status/error line shown in the footer until the next action.
     notice: Option<String>,
-    /// `3` asked for Git Graph: the event loop hands the terminal to it.
-    graph_requested: bool,
     /// Active `/` find, highlighted until Esc.
     find: Option<FindState>,
     /// The view this sidebar showed at the last check, to tell a switch the
@@ -637,7 +637,6 @@ impl App {
             my_tab: None,
             focus_seen: None,
             picking: None,
-            graph_requested: false,
             cwd_follower,
             repos,
             deco: Decorations::empty(),
@@ -676,6 +675,11 @@ impl App {
         self.sync_shared_tree();
         self.collect_quick_index();
         self.collect_usage();
+        let root = self.tree.root_path();
+        if let Some(Overlay::GitGraph(graph)) = &mut self.overlay {
+            graph.set_dir(&root);
+            graph.tick();
+        }
         self.system_monitor.tick(
             matches!(self.overlay, Some(Overlay::Usage)),
             std::time::Instant::now(),
@@ -715,6 +719,7 @@ impl App {
             None => sidebar::Activity::Explorer,
             Some(Overlay::ContentSearch { .. }) => sidebar::Activity::Search,
             Some(Overlay::Usage) => sidebar::Activity::Usage,
+            Some(Overlay::GitGraph(_)) => sidebar::Activity::SourceControl,
             // A modal (menu, prompt, settings…) sits over whatever view was
             // showing; it is not a view switch of its own.
             Some(_) => self.last_activity,
@@ -744,7 +749,7 @@ impl App {
         }
         if !matches!(
             self.overlay,
-            None | Some(Overlay::ContentSearch { .. } | Overlay::Usage)
+            None | Some(Overlay::ContentSearch { .. } | Overlay::Usage | Overlay::GitGraph(_))
         ) {
             return None;
         }
@@ -752,9 +757,7 @@ impl App {
             sidebar::Activity::Explorer => self.overlay = None,
             sidebar::Activity::Usage => self.open_usage(),
             sidebar::Activity::Search => self.open_content_search(false),
-            // Git Graph runs as its own program, opened only where it was
-            // asked for: never followed from another sidebar.
-            sidebar::Activity::SourceControl => {}
+            sidebar::Activity::SourceControl => self.open_git_graph(),
         }
         self.last_activity = self.current_activity();
         None
@@ -1411,8 +1414,12 @@ impl App {
             let ctrl = injected_view.is_some()
                 || (key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT));
+            let graph_idle =
+                matches!(&self.overlay, Some(Overlay::GitGraph(g)) if !g.captures_text());
             let bare_switch = key.modifiers.is_empty()
-                && (self.search_text_unfocused() || matches!(self.overlay, Some(Overlay::Usage)));
+                && (self.search_text_unfocused()
+                    || graph_idle
+                    || matches!(self.overlay, Some(Overlay::Usage)));
             if ctrl || bare_switch {
                 if herdr_sidebar::host::is_dock() && c == '4' {
                     return None;
@@ -1427,7 +1434,11 @@ impl App {
                         // overlay lands on it in-process.
                         if matches!(
                             self.overlay,
-                            Some(Overlay::ContentSearch { .. } | Overlay::Usage)
+                            Some(
+                                Overlay::ContentSearch { .. }
+                                    | Overlay::Usage
+                                    | Overlay::GitGraph(_)
+                            )
                         ) || ctrl
                         {
                             self.overlay = None;
@@ -1455,6 +1466,11 @@ impl App {
             }
         }
         self.notice = None;
+        if let Some(Overlay::GitGraph(graph)) = &mut self.overlay {
+            let action = graph.on_key(key);
+            self.graph_action(action);
+            return None;
+        }
         if self.overlay.is_some() {
             if matches!(self.overlay, Some(Overlay::ContentSearch { .. }))
                 && matches!(
@@ -1564,7 +1580,7 @@ impl App {
         if self.overlay.is_some()
             && !matches!(
                 self.overlay,
-                Some(Overlay::ContentSearch { .. } | Overlay::Usage)
+                Some(Overlay::ContentSearch { .. } | Overlay::Usage | Overlay::GitGraph(_))
             )
         {
             self.overlay_mouse(mouse);
@@ -1610,6 +1626,17 @@ impl App {
                 self.sync_git_footer();
                 return None;
             }
+        }
+        if let Some(Overlay::GitGraph(graph)) = &mut self.overlay {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && hits_collapse_button(mouse.column, mouse.row, self.last_width, self.last_height)
+            {
+                self.hide();
+                return None;
+            }
+            let action = graph.on_mouse(mouse);
+            self.graph_action(action);
+            return None;
         }
         if matches!(self.overlay, Some(Overlay::ContentSearch { .. })) {
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -2155,6 +2182,8 @@ impl App {
                     }
                 }
             }
+            // Handled by on_key before it gets here.
+            Some(Overlay::GitGraph(_)) => Cmd::Nothing,
             Some(Overlay::Usage) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Cmd::Close,
                 KeyCode::Char('r') => Cmd::UsageRefresh,
@@ -3773,23 +3802,49 @@ impl App {
         }
     }
 
-    /// `3` / the activity bar: Git Graph (git-graph-tui) for this folder.
-    /// The event loop runs it in this terminal and comes back when it quits.
+    /// `3` / the activity bar: the commit graph of the folder's repository.
     pub fn open_git_graph(&mut self) {
+        if matches!(self.overlay, Some(Overlay::GitGraph(_))) {
+            return;
+        }
         self.suspended_search = None;
-        self.graph_requested = true;
+        self.overlay = Some(Overlay::GitGraph(Box::new(
+            super::graph_view::GraphView::new(self.tree.root_path()),
+        )));
     }
 
-    /// Whether `3` asked for Git Graph since the last call, and whether the
-    /// Usage view was showing (to return to it).
-    pub fn take_graph_request(&mut self) -> Option<bool> {
-        std::mem::take(&mut self.graph_requested)
-            .then_some(matches!(self.overlay, Some(Overlay::Usage)))
-    }
-
-    /// Show a one-line notice in the footer.
-    pub fn set_notice(&mut self, notice: String) {
-        self.notice = Some(notice);
+    fn graph_action(&mut self, action: super::graph_view::GraphAction) {
+        use super::graph_view::GraphAction;
+        match action {
+            GraphAction::None => {}
+            GraphAction::Close => {
+                self.overlay = None;
+                if self.merged() {
+                    self.sidebar_state = sidebar::update_state(|state| {
+                        state.set_activity(sidebar::Activity::Explorer);
+                    });
+                }
+            }
+            GraphAction::Copy(hash) => {
+                let short: String = hash.chars().take(7).collect();
+                self.notice = Some(match actions::copy_to_clipboard(&hash) {
+                    Ok(_) => format!(" copied {short}"),
+                    Err(err) => format!(" copy failed: {err}"),
+                });
+            }
+            GraphAction::OpenShow { root, hash } => {
+                let Some(pane_id) = self.pane_ctl.as_ref().map(|c| c.pane_id.clone()) else {
+                    self.notice = Some(" diff needs the preview pane".into());
+                    return;
+                };
+                let payload = herdr_sidebar::viewer::show_request(&root, &hash, None);
+                let doc_key = herdr_sidebar::viewer::doc_key_for_show(&root, &hash, None);
+                match herdr_sidebar::viewer::open_in_pane(&pane_id, &root, &doc_key, &payload) {
+                    Ok(target) => self.last_preview = Some((doc_key, target)),
+                    Err(e) => self.notice = Some(format!(" {e}")),
+                }
+            }
+        }
     }
 
     /// `1` / the activity bar: show the Usage view, fetching if what we have
@@ -4152,7 +4207,9 @@ impl App {
         // the pane label ("Explorer"/"Sidebar") — a second border read as a
         // double frame.
         let search_active = matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
-        let footer_height = if search_active || matches!(self.overlay, Some(Overlay::Usage)) {
+        let footer_height = if search_active
+            || matches!(self.overlay, Some(Overlay::Usage | Overlay::GitGraph(_)))
+        {
             1
         } else {
             self.footer_height(frame.area().width)
@@ -4171,6 +4228,26 @@ impl App {
 
         if self.merged() {
             self.draw_activity_bar(frame, activity);
+        }
+        if let Some(Overlay::GitGraph(graph)) = &mut self.overlay {
+            let area = Rect::new(
+                header.x,
+                header.y,
+                header.width,
+                header.height.saturating_add(body.height),
+            );
+            graph.draw(frame, area);
+            let hint_text = graph.hint();
+            let [hint, button] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(3)]).areas(footer);
+            let text = self.notice.clone().unwrap_or_else(|| hint_text.to_string());
+            frame.render_widget(Paragraph::new(text.dim()), hint);
+            frame.render_widget(
+                Paragraph::new("«".bold().fg(palette().header_accent)).alignment(Alignment::Center),
+                button,
+            );
+            self.body = BodyGeom::default();
+            return;
         }
         if matches!(self.overlay, Some(Overlay::Usage)) {
             let area = Rect::new(
@@ -4568,8 +4645,7 @@ impl App {
         let usage_icon = herdr_sidebar::ui::usage_icon(self.theme);
         let search_active = matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
         let usage_active = matches!(self.overlay, Some(Overlay::Usage));
-        // Git Graph takes the whole pane while it runs: never shown active here.
-        let git_active = false;
+        let git_active = matches!(self.overlay, Some(Overlay::GitGraph(_)));
         // Both FA glyphs (folder, code-fork) render two cells wide in the
         // non-Mono Nerd Font; reserve the second cell in each chip so the
         // highlights are equal-sized with centered icons.

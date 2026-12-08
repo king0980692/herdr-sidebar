@@ -163,13 +163,18 @@ working panes back manually. Third-party TUIs are not yet verified with takeover
 
 ### Source Control: Git Graph
 
-`3` (or the activity-bar button) hands the pane to [git-graph-tui](https://github.com/king0980692/git-graph-tui)
-(`ggt`, a fork of allient/git-graph-tui) on the sidebar's folder; quitting it (`q`) returns to the
-sidebar. It works docked too. `ggt` is looked up in `$HERDR_SIDEBAR_GGT`, beside the sidebar's own
-program (herdr-tui installs it there), then on `PATH`.
+A read-only commit graph, laid out for a narrow sidebar (it also fills the files dock).
+Almost every column goes to the graph: colored lanes, one ref pill, and the subject.
 
-The previous staging/commit panel is tag `archive/source-control-tab`; an in-house narrow graph
-that preceded git-graph-tui is tag `archive/narrow-git-graph`.
+- Click a commit (or `Enter`) to float its details over the graph: refs, author, date,
+  the full message, and the changed files. Click it again or press Esc to close.
+- `d` (or right-click) opens the commit's patch in the preview pane; `y` copies its hash.
+- Click the `⎇` label (or `b`) to show all branches, local branches, or one branch.
+- `/` searches subjects, authors, hashes, and ref names.
+- The graph follows the sidebar's folder and reloads on its own when HEAD or a ref moves.
+
+The previous staging/commit panel is retired; tag `archive/source-control-tab`
+holds its last version. Branch switching and sync stay in the Git footer.
 
 ## Settings
 
@@ -194,19 +199,19 @@ folder stays put until that pane changes directory again.
 
 ## Keys
 
-| Explorer / Search | Action |
-|---|---|
-| `↑↓` / `jk` | move |
-| `←→` / `hl` | fold / unfold |
-| `Enter` | toggle / preview |
-| `Ctrl+P` | quick open |
-| `Ctrl+F` | content search |
-| `.` | hidden files |
-| `r` | refresh |
-| `m` | context menu |
-| `s` | settings |
-| `b` | hide |
-| `1` / `2` / `3` / `4` | Usage / Explorer / Git Graph (ggt) / Search |
+| Explorer / Search | Action | Git Graph | Action |
+|---|---|---|---|
+| `↑↓` / `jk` | move | `↑↓` / `jk`, PgUp/PgDn | move |
+| `←→` / `hl` | fold / unfold | `Enter` / click | commit details |
+| `Enter` | toggle / preview | `d` / right-click | patch in preview |
+| `Ctrl+P` | quick open | `y` | copy hash |
+| `Ctrl+F` | content search | `b` | branch filter |
+| `.` | hidden files | `/` | search commits |
+| `r` | refresh | `r` | reload |
+| `m` | context menu | Esc | close details / back |
+| `s` | settings | `J`/`K`, `Ctrl+D`/`Ctrl+U` | scroll details |
+| `b` | hide | | |
+| `1` / `2` / `3` / `4` | Usage / Explorer / Git / Search | `1` / `2` / `3` / `4` | change view |
 
 Preview: drag to select (releasing copies, following herdr's `copy_on_select`),
 `Ctrl/Cmd+C` to copy, arrows/PageUp/PageDown or

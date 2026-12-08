@@ -23,14 +23,16 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use herdr_sidebar::gitgraph::{
     self, BranchFilter, CommitDetail, GraphCell, GraphRow, RefKind, classify_ref,
 };
-use herdr_sidebar::ui::{draw_scrollbar, hits, hover_style, palette, selection_style};
+use herdr_sidebar::ui::{draw_scrollbar, hits, palette, selection_style};
 
 /// How often HEAD and the refs are checked for movement.
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Commits loaded at first, and added each time the end comes into view.
 const PAGE_COMMITS: usize = 200;
-/// Terminal rows per commit: the node row and the subject row.
+/// Terminal rows per commit at least: the node row and the subject row.
 const ROW_HEIGHT: u16 = 2;
+/// A subject wraps onto at most this many rows before it is cut.
+const MAX_SUBJECT_LINES: usize = 3;
 /// Commits one wheel notch moves.
 const WHEEL_COMMITS: usize = 2;
 
@@ -119,6 +121,11 @@ pub struct GraphView {
     title: Rect,
     filter_zone: (u16, u16),
     hovered: Option<usize>,
+    /// Screen rows `[start, end)` of each commit drawn last frame.
+    drawn: Vec<(u16, u16, usize)>,
+    /// Commits that fully fit, and the furthest scroll, from the last draw.
+    fit: Option<usize>,
+    max_scroll_cache: Option<usize>,
 }
 
 impl GraphView {
@@ -154,6 +161,9 @@ impl GraphView {
             title: Rect::default(),
             filter_zone: (0, 0),
             hovered: None,
+            drawn: Vec::new(),
+            fit: None,
+            max_scroll_cache: None,
         }
     }
 
@@ -324,11 +334,14 @@ impl GraphView {
 
     /// Commits that fit in the list.
     fn page(&self) -> usize {
-        usize::from(self.list.height / ROW_HEIGHT).max(1)
+        self.fit
+            .unwrap_or(usize::from(self.list.height / ROW_HEIGHT))
+            .max(1)
     }
 
     fn max_scroll(&self) -> usize {
-        self.rows.len().saturating_sub(self.page())
+        self.max_scroll_cache
+            .unwrap_or_else(|| self.rows.len().saturating_sub(self.page()))
     }
 
     fn selected_row(&self) -> Option<&GraphRow> {
@@ -576,8 +589,10 @@ impl GraphView {
         if y < self.list.y || y >= self.list.bottom() {
             return None;
         }
-        let index = self.scroll + usize::from((y - self.list.y) / ROW_HEIGHT);
-        (index < self.rows.len()).then_some(index)
+        self.drawn
+            .iter()
+            .find(|(start, end, _)| y >= *start && y < *end)
+            .map(|(_, _, index)| *index)
     }
 
     pub fn on_mouse(&mut self, mouse: MouseEvent) -> GraphAction {
@@ -694,56 +709,82 @@ impl GraphView {
             return;
         }
 
-        let page = self.page();
+        let width = usize::from(list.width.saturating_sub(1));
+        let height = usize::from(list.height);
+        let lanes_from = |scroll: usize| {
+            self.rows[scroll.min(self.rows.len() - 1)..(scroll + height).min(self.rows.len())]
+                .iter()
+                .map(|r| r.cells.len().max(r.below.len()))
+                .max()
+                .unwrap_or(1)
+                .clamp(1, lane_cap(width))
+        };
+        let room = |lanes: usize| text_room(width, lanes);
+        let rows_of = |i: usize, lanes: usize| commit_height(&self.rows[i], room(lanes));
         if self.snap {
             if self.selected < self.scroll {
                 self.scroll = self.selected;
-            } else if self.selected >= self.scroll + page {
-                self.scroll = self.selected + 1 - page;
+            } else {
+                let lanes = lanes_from(self.scroll);
+                while self.scroll < self.selected
+                    && (self.scroll..=self.selected)
+                        .map(|i| rows_of(i, lanes))
+                        .sum::<usize>()
+                        > height
+                {
+                    self.scroll += 1;
+                }
             }
             self.snap = false;
         }
-        self.scroll = self.scroll.min(self.max_scroll());
+        // The furthest scroll that still fills the list.
+        let end_lanes = lanes_from(self.rows.len().saturating_sub(height));
+        let (mut first, mut used) = (self.rows.len(), 0);
+        while first > 0 && used + rows_of(first - 1, end_lanes) <= height {
+            used += rows_of(first - 1, end_lanes);
+            first -= 1;
+        }
+        self.max_scroll_cache = Some(first);
+        self.scroll = self.scroll.min(first);
 
-        let width = usize::from(list.width.saturating_sub(1));
-        let shown = self.scroll..(self.scroll + page).min(self.rows.len());
-        let lanes = self.rows[shown.clone()]
-            .iter()
-            .map(|r| r.cells.len().max(r.below.len()))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, lane_cap(width));
+        let lanes = lanes_from(self.scroll);
         let now = now();
         let matched: HashSet<usize> = self.search.matches.iter().copied().collect();
-        let mut lines = Vec::with_capacity(page * 2);
-        for index in shown {
-            let style = if index == self.selected {
-                selection_style(true)
-            } else if self.hovered == Some(index) {
-                hover_style()
-            } else {
-                Style::default()
-            };
+        let mut lines = Vec::with_capacity(height);
+        self.drawn.clear();
+        let mut fit = 0;
+        for index in self.scroll..self.rows.len() {
+            if lines.len() >= height {
+                break;
+            }
+            // Focus is on the node, not the row: no row background.
+            let style = Style::default();
             let look = RowLook {
                 lanes,
                 width,
                 boundary: self.boundary.get(index).copied().unwrap_or(false),
                 selected: index == self.selected,
+                hovered: self.hovered == Some(index),
                 matched: matched.contains(&index),
                 now,
             };
-            let [head, tail] = commit_lines(&self.rows[index], &look);
-            lines.push(head.style(style));
-            lines.push(tail.style(style));
+            let start = lines.len();
+            lines.extend(
+                commit_lines(&self.rows[index], &look)
+                    .into_iter()
+                    .map(|line| line.style(style)),
+            );
+            if lines.len() <= height {
+                fit += 1;
+            }
+            let end = lines.len().min(height);
+            self.drawn
+                .push((list.y + start as u16, list.y + end as u16, index));
         }
+        lines.truncate(height);
+        self.fit = Some(fit);
         frame.render_widget(Paragraph::new(lines), list);
-        draw_scrollbar(
-            frame,
-            list,
-            self.rows.len() * usize::from(ROW_HEIGHT),
-            usize::from(list.height),
-            self.scroll * usize::from(ROW_HEIGHT),
-        );
+        draw_scrollbar(frame, list, self.rows.len(), fit.max(1), self.scroll);
         self.draw_strip(frame, strip, width);
         self.draw_picker(frame, list);
     }
@@ -893,10 +934,10 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// At most this many lanes: three fifths of the row (half under 24
-/// columns), two cells each.
+/// At most this many lanes: three fifths of the row (half under 32
+/// columns, where the words need the room), two cells each.
 fn lane_cap(width: usize) -> usize {
-    let cells = if width < 24 { width / 2 } else { width * 3 / 5 };
+    let cells = if width < 32 { width / 2 } else { width * 3 / 5 };
     cells.div_ceil(2).clamp(2, 24)
 }
 
@@ -1024,14 +1065,38 @@ struct RowLook {
     /// Columns for the row (the scrollbar column excluded).
     width: usize,
     boundary: bool,
+    /// The focused commit: its node is filled, its words stand out.
     selected: bool,
+    hovered: bool,
     matched: bool,
     now: i64,
 }
 
-/// The node row and the subject row of one commit, each exactly
-/// `look.width` columns.
-fn commit_lines(row: &GraphRow, look: &RowLook) -> [Line<'static>; 2] {
+/// Columns left for refs and the subject beside `lanes` lanes.
+fn text_room(width: usize, lanes: usize) -> usize {
+    width.saturating_sub(1 + lanes * 2 - 1 + 1)
+}
+
+/// The subject wrapped to `room` columns: at most [`MAX_SUBJECT_LINES`]
+/// rows, the last cut with `…` when it still does not fit.
+fn subject_lines(subject: &str, room: usize) -> Vec<String> {
+    let mut lines = wrap(subject, room.max(1));
+    if lines.len() > MAX_SUBJECT_LINES {
+        let rest = lines[MAX_SUBJECT_LINES - 1..].join(" ");
+        lines.truncate(MAX_SUBJECT_LINES - 1);
+        lines.push(truncate(&format!("{rest}…"), room));
+    }
+    lines
+}
+
+/// Terminal rows one commit takes.
+fn commit_height(row: &GraphRow, room: usize) -> usize {
+    1 + subject_lines(&row.commit.subject, room).len()
+}
+
+/// The node row, then the subject wrapped beside the lanes running on;
+/// every line exactly `look.width` columns.
+fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
     let colors = palette();
     let head = is_head(row);
     let mut node_cells = row.clipped_cells(look.lanes);
@@ -1059,18 +1124,41 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> [Line<'static>; 2] {
     }
     let graph_width = look.lanes * 2 - 1;
     // ▌ marks the selection by shape too, not only by its background.
-    let gutter = || {
-        if look.selected {
-            Span::styled("▌", Style::default().fg(colors.accent))
-        } else {
-            Span::raw(" ")
-        }
-    };
-    let text_room = look.width.saturating_sub(1 + graph_width + 1);
+    let gutter = || Span::raw(" ");
+    let text_room = text_room(look.width, look.lanes);
+    debug_assert_eq!(look.width.saturating_sub(graph_width + 2), text_room);
 
     // Row 1: node, refs, and the hash (40+) with age and author (60+).
     let mut first = vec![gutter()];
-    first.extend(graph_spans(&widen(&node_cells, look.lanes)));
+    let node_color = node_cells
+        .iter()
+        .find(|c| is_node(c.ch))
+        .map_or(colors.accent, |c| lane_color(c.color));
+    first.extend(
+        graph_spans(&widen(&node_cells, look.lanes))
+            .into_iter()
+            .map(|span| {
+                // The focused node is filled with its lane's color: shape and
+                // brightness change, not only a hue.
+                if look.selected && span.content.chars().any(is_node) {
+                    Span::styled(
+                        span.content,
+                        Style::default()
+                            .fg(node_color)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    )
+                } else if look.hovered && span.content.chars().any(is_node) {
+                    Span::styled(
+                        span.content,
+                        Style::default()
+                            .fg(node_color)
+                            .add_modifier(Modifier::UNDERLINED | Modifier::BOLD),
+                    )
+                } else {
+                    span
+                }
+            }),
+    );
     first.push(Span::raw(" "));
     let right = if look.width >= 60 {
         let age = gitgraph::relative_age(row.commit.timestamp, look.now);
@@ -1094,22 +1182,29 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> [Line<'static>; 2] {
     ));
     first.push(Span::raw(right).dim());
 
-    // Row 2: the lanes running on, and the subject.
-    let mut second = vec![gutter()];
-    second.extend(graph_spans(&widen(&below, look.lanes)));
-    second.push(Span::raw(" "));
-    let subject = truncate(&row.commit.subject, text_room);
-    let used = subject.width();
-    let subject_style = if look.matched {
+    // Then the lanes running on, and the subject wrapped beside them.
+    let subject_style = if look.selected {
+        Style::default().fg(node_color).add_modifier(Modifier::BOLD)
+    } else if look.matched {
         Style::default()
             .fg(colors.accent)
             .add_modifier(Modifier::UNDERLINED)
+    } else if look.hovered {
+        Style::default().add_modifier(Modifier::UNDERLINED)
     } else {
         Style::default()
     };
-    second.push(Span::styled(subject, subject_style));
-    second.push(Span::raw(" ".repeat(text_room.saturating_sub(used))));
-    [Line::from(first), Line::from(second)]
+    let mut lines = vec![Line::from(first)];
+    for text in subject_lines(&row.commit.subject, text_room) {
+        let mut spans = vec![gutter()];
+        spans.extend(graph_spans(&widen(&below, look.lanes)));
+        spans.push(Span::raw(" "));
+        let used = text.width();
+        spans.push(Span::styled(text, subject_style));
+        spans.push(Span::raw(" ".repeat(text_room.saturating_sub(used))));
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 /// Ref names that fit in `room`, most important first; the rest are
@@ -1378,6 +1473,7 @@ mod tests {
             width,
             boundary: false,
             selected: false,
+            hovered: false,
             matched: false,
             now: 0,
         }
@@ -1387,8 +1483,10 @@ mod tests {
         layout_graph(commits)
             .iter()
             .flat_map(|row| {
-                let [a, b] = commit_lines(row, &look(lanes, 30));
-                [text(&a), text(&b)]
+                commit_lines(row, &look(lanes, 30))
+                    .iter()
+                    .map(text)
+                    .collect::<Vec<_>>()
             })
             .map(|line| line.chars().skip(1).take(lanes * 2 - 1).collect::<String>())
             .map(|line| line.trim_end().to_string())
@@ -1417,7 +1515,7 @@ mod tests {
         let mut commit = node("h", &[]);
         commit.refs = vec!["HEAD -> main".into()];
         let rows = layout_graph(vec![commit]);
-        let [first, _] = commit_lines(&rows[0], &look(1, 30));
+        let first = commit_lines(&rows[0], &look(1, 30)).remove(0);
         assert!(text(&first).contains(HEAD_NODE), "{:?}", text(&first));
     }
 
@@ -1426,7 +1524,7 @@ mod tests {
         let rows = layout_graph(vec![node("b", &["outside"])]);
         let mut l = look(1, 30);
         l.boundary = true;
-        let [_, second] = commit_lines(&rows[0], &l);
+        let second = commit_lines(&rows[0], &l).remove(1);
         assert!(text(&second).contains(BOUNDARY));
     }
 
@@ -1451,6 +1549,35 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_dock_wraps_the_subject_instead_of_hiding_it() {
+        let mut commit = node("w", &[]);
+        commit.subject = "Fix slow timeout handling on flaky networks".into();
+        let rows = layout_graph(vec![commit]);
+        let lines = commit_lines(&rows[0], &look(1, 20));
+        let words: String = lines[1..]
+            .iter()
+            .map(|l| {
+                text(l)
+                    .chars()
+                    .skip(3)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(words, "Fix slow timeout handling on flaky networks");
+        assert!(lines.iter().all(|l| text(l).width() == 20));
+        // Very long subjects stop at three rows and say so.
+        let mut long = node("l", &[]);
+        long.subject = "word ".repeat(40);
+        let rows = layout_graph(vec![long]);
+        let lines = commit_lines(&rows[0], &look(1, 20));
+        assert_eq!(lines.len(), 1 + MAX_SUBJECT_LINES);
+        assert!(text(&lines[MAX_SUBJECT_LINES]).contains('…'));
+    }
+
+    #[test]
     fn narrow_rows_show_one_ref_and_count_the_rest() {
         let refs: Vec<String> = vec![
             "origin/main".into(),
@@ -1468,18 +1595,19 @@ mod tests {
     #[test]
     fn wide_rows_add_hash_then_author_and_age() {
         let rows = layout_graph(vec![node("abcdef1", &[])]);
-        let [narrow, _] = commit_lines(&rows[0], &look(1, 32));
+        let narrow = commit_lines(&rows[0], &look(1, 32)).remove(0);
         assert!(!text(&narrow).contains("abcdef1"));
-        let [mid, _] = commit_lines(&rows[0], &look(1, 44));
+        let mid = commit_lines(&rows[0], &look(1, 44)).remove(0);
         assert!(text(&mid).trim_end().ends_with("abcdef1"));
-        let [wide, _] = commit_lines(&rows[0], &look(1, 70));
+        let wide = commit_lines(&rows[0], &look(1, 70)).remove(0);
         assert!(text(&wide).contains("A · now"), "{:?}", text(&wide));
     }
 
     #[test]
     fn lanes_keep_most_of_a_narrow_dock() {
         assert_eq!(lane_cap(20), 5);
-        assert_eq!(lane_cap(31), 9);
+        assert_eq!(lane_cap(31), 8);
+        assert_eq!(lane_cap(40), 12);
         assert_eq!(lane_cap(200), 24);
     }
 

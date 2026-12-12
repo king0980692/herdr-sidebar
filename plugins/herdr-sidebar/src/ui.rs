@@ -47,6 +47,8 @@ pub struct Palette {
     /// cannot borrow `button_fg` — white on a light grey button is invisible.
     pub sync_fg: Color,
     pub header_accent: Color,
+    /// The Usage marker for the account currently serving requests.
+    pub usage_active: Color,
     /// Row foregrounds that go with the three row backgrounds above.
     /// `Color::Reset` = keep the terminal's own foreground.
     pub selection_fg: Color,
@@ -95,6 +97,7 @@ const VSCODE_PALETTE: Palette = Palette {
     sync_busy_bg: Color::Rgb(0x2d, 0x2d, 0x33),
     sync_fg: Color::White,
     header_accent: Color::LightBlue,
+    usage_active: Color::Rgb(0xbb, 0x9a, 0xf7),
     selection_fg: Color::Reset,
     selection_unfocused_fg: Color::Reset,
     hover_fg: Color::Reset,
@@ -140,6 +143,7 @@ const LIGHT_PALETTE: Palette = Palette {
     sync_busy_bg: Color::Rgb(0xeb, 0xed, 0xef),
     sync_fg: Color::Rgb(0x24, 0x29, 0x2f),
     header_accent: Color::Rgb(0x00, 0x58, 0xa8),
+    usage_active: Color::Rgb(0x6f, 0x42, 0xc1),
     selection_fg: Color::Rgb(0x0a, 0x0a, 0x0a),
     selection_unfocused_fg: Color::Rgb(0x1f, 0x1f, 0x1f),
     hover_fg: Color::Reset,
@@ -178,6 +182,7 @@ const TERMINAL_PALETTE: Palette = Palette {
     sync_busy_bg: Color::Black,
     sync_fg: Color::White,
     header_accent: Color::LightBlue,
+    usage_active: Color::Rgb(0xbb, 0x9a, 0xf7),
     selection_fg: Color::White,
     selection_unfocused_fg: Color::White,
     hover_fg: Color::Gray,

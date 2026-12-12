@@ -6208,7 +6208,7 @@ fn usage_card(
         if provider.active {
             account.push(Span::styled(
                 marker,
-                Style::default().fg(palette().added).bold(),
+                Style::default().fg(palette().usage_active).bold(),
             ));
         }
         if badge_width > 0 && width > 6 {

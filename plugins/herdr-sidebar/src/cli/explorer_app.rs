@@ -6120,11 +6120,15 @@ fn usage_window_label(label: &str) -> String {
             _ => return None,
         })
     };
-    // "7 days · Fable" → "7d Fable": the scope survives, the period shrinks.
-    if let Some((period, scope)) = label.split_once(" · ")
-        && let Some(p) = short(period.trim())
-    {
-        return format!("{p} {}", scope.trim());
+    // Put the period first so a narrow pane doesn't clip the difference
+    // between windows for the same pool. Magpie can put it on either side.
+    if let Some((left, right)) = label.split_once(" · ") {
+        if let Some(period) = short(left.trim()) {
+            return format!("{period} {}", right.trim());
+        }
+        if let Some(period) = short(right.trim()) {
+            return format!("{period} {}", left.trim());
+        }
     }
     short(label).map_or_else(|| label.to_string(), str::to_string)
 }
@@ -6628,6 +6632,8 @@ mod tests {
             .join("\n");
         assert!(text.contains("Magpie · updated 16:00 · stale"), "{text}");
         assert_eq!(usage_window_label("7 days · Fable"), "7d Fable");
+        assert_eq!(usage_window_label("Gemini · 5h"), "5h Gemini");
+        assert_eq!(usage_window_label("Claude & GPT · 7d"), "7d Claude & GPT");
         assert_eq!(
             usage_window_label("Premium requests 0/200"),
             "Premium requests 0/200"

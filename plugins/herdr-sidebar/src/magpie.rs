@@ -152,7 +152,8 @@ fn provider_name(name: &str) -> &'static str {
         "codex" | "openai" => "Codex",
         "opencode" | "opencode-go" | "opencode go" => "OpenCode Go",
         "copilot" | "github-copilot" | "github copilot" => "Copilot",
-        "gemini" | "gemini-cli" | "gemini cli" | "antigravity" => "Gemini",
+        "agy-usage" | "antigravity" | "antigravity (agy)" => "Antigravity (agy)",
+        "gemini" | "gemini-cli" | "gemini cli" => "Gemini",
         "" | "magpie" => "Magpie",
         _ => "Other",
     }
@@ -210,6 +211,10 @@ fn parse_cards(body: &[u8]) -> Result<Vec<Card>, String> {
             },
             known => known,
         };
+        // Copilot is hidden in Usage; its gateway subscription is untouched.
+        if name == "Copilot" {
+            continue;
+        }
         let user = string(v, "user");
         let alias = string(v, "alias");
         let account = match (alias, user) {
@@ -301,7 +306,7 @@ fn parse_cards(body: &[u8]) -> Result<Vec<Card>, String> {
     result.sort_by_key(|card| match card.name.as_str() {
         "Claude" => 0,
         "Codex" => 1,
-        "Copilot" => 2,
+        "Antigravity (agy)" => 2,
         "OpenCode Go" => 3,
         "Gemini" => 4,
         _ => 5,
@@ -312,6 +317,11 @@ fn parse_cards(body: &[u8]) -> Result<Vec<Card>, String> {
 fn render(snapshot: &Snapshot, time: i64, status: Option<&str>) -> Vec<Provider> {
     let mut result = Vec::new();
     for card in &snapshot.cards {
+        let name = provider_name(&card.name);
+        // A last-good snapshot from an older build may still include Copilot.
+        if name == "Copilot" {
+            continue;
+        }
         let source_time = card.read_at.as_deref().and_then(parse_time);
         // A busy lock ("updating") is not staleness; only failure or old data is.
         let stale = snapshot.failed
@@ -332,7 +342,7 @@ fn render(snapshot: &Snapshot, time: i64, status: Option<&str>) -> Vec<Provider>
             notes.push(s.into());
         }
         result.push(Provider {
-            name: provider_name(&card.name),
+            name,
             plan: card.plan.clone(),
             account: card.account.clone(),
             windows: card
@@ -622,11 +632,65 @@ mod tests {
         let bad = parse_cards(br#"{"cards":[{"provider":"sk-secret","windows":[{"name":"Bad","used":101},{"name":"Text","used":"50"},{"name":"Negative","used":-1}]}]}"#).unwrap();
         assert!(bad[0].windows.is_empty());
         assert_eq!(bad[0].name, "Other");
-        let copilot = parse_cards(br#"{"data":[{"provider":"copilot","name":"Copilot","windows":[{"name":"Premium requests","used":0,"display":"0 / 200"},{"name":"Chat requests","used":0,"display":"Unlimited"}]}]}"#).unwrap();
-        assert_eq!(copilot[0].name, "Copilot");
-        assert_eq!(copilot[0].windows.len(), 1);
-        assert_eq!(copilot[0].windows[0].label, "Premium requests 0/200");
-        assert!(copilot[0].note.contains("Chat requests: unlimited"));
+        let cards = parse_cards(br#"{"data":[{"provider":"codex","windows":[{"name":"Requests","used":0,"display":"0 / 200"},{"name":"Chat requests","used":0,"display":"Unlimited"}]}]}"#).unwrap();
+        assert_eq!(cards[0].windows.len(), 1);
+        assert_eq!(cards[0].windows[0].label, "Requests 0/200");
+        assert!(cards[0].note.contains("Chat requests: unlimited"));
+    }
+    #[test]
+    fn antigravity_keeps_all_four_windows_without_showing_copilot() {
+        let mut cards = parse_cards(
+            br#"{"data":[
+                {"provider":"copilot","windows":[]},
+                {"provider":"github-copilot","windows":[]},
+                {"name":"GitHub Copilot","windows":[]},
+                {"provider":"agy-usage","alias":"local agy","windows":[
+                    {"name":"Gemini \u00b7 5h","used":16,"resetsAt":"2026-12-19T22:33:00+08:00"},
+                    {"name":"Gemini \u00b7 7d","remaining":93},
+                    {"name":"Claude & GPT \u00b7 5h","used":0},
+                    {"name":"Claude & GPT \u00b7 7d","used":0}
+                ]},
+                {"provider":"gemini-cli","windows":[]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].name, "Antigravity (agy)");
+        assert_eq!(cards[1].name, "Gemini");
+        // Simulate a last-good cache written before Copilot was hidden.
+        cards.push(Card {
+            name: "Copilot".into(),
+            ..cards[1].clone()
+        });
+        let snapshot = Snapshot {
+            endpoint: DEFAULT_URL.into(),
+            attempted: 0,
+            failed: true,
+            cards,
+        };
+        let rendered = render(&snapshot, 0, None);
+        assert_eq!(rendered.len(), 2);
+        let agy = &rendered[0];
+        assert_eq!(agy.name, "Antigravity (agy)");
+        assert_eq!(agy.account.as_deref(), Some("local agy"));
+        assert!(!agy.active);
+        assert_eq!(
+            agy.windows
+                .iter()
+                .map(|w| (w.label.as_str(), w.used))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Gemini · 5h", 16.0),
+                ("Gemini · 7d", 7.0),
+                ("Claude & GPT · 5h", 0.0),
+                ("Claude & GPT · 7d", 0.0)
+            ]
+        );
+        assert_eq!(
+            agy.windows[0].resets_at,
+            parse_time("2026-12-19T22:33:00+08:00")
+        );
+        assert_eq!(agy.windows[2].resets_at, None);
     }
     #[test]
     fn cache_reuses_backoffs_retains_good_and_separates_endpoints() {

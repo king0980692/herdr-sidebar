@@ -1,13 +1,24 @@
 //! The Source Control activity: a read-only commit graph for a narrow
-//! sidebar, graph first. Every commit takes two rows: its node with its refs
-//! (and, when wide enough, hash, age and author), then the lanes running on
-//! down beside its subject. Lanes are two cells apart, so merges and forks
-//! read as real edges even in a 24-column dock. The selected commit's hash,
-//! author and age sit in a strip at the bottom; Enter grows that strip into
-//! the full message and changed files, and `d` opens the patch in the
-//! preview pane.
+//! sidebar, graph first. Every line takes two rows: its node, then the
+//! lanes running on down. Lanes are two cells apart and start at the left
+//! edge, so merges and forks read as real edges even in a 24-column dock,
+//! and the columns right of the graph carry inline labels.
+//!
+//! Graph shows structure, labels show importance, the cursor reveals
+//! context, the inspector gives details:
+//! - Labels: HEAD, branches and tags always; remotes, merges and forks
+//!   when they fit; the selected commit's subject, and dimmer subjects for
+//!   the commits next to it. Plain commits say nothing (see
+//!   `graphlabels`); which commit is what comes from refs and the DAG
+//!   (see `graphsemantic`), never from message wording.
+//! - `v` cycles Semantic (the default), Detailed (every subject) and
+//!   Overview (plain linear runs folded into `⋮ N commits`; `z` opens one).
+//! - The inspector at the bottom keeps one height: refs, subject, hash ·
+//!   author · age, and the commit's size once the cursor rests. Enter grows
+//!   it into the full message and changed files; `d` opens the patch in the
+//!   preview pane.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -21,8 +32,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use herdr_sidebar::gitgraph::{
-    self, BranchFilter, CommitDetail, GraphCell, GraphRow, RefKind, classify_ref,
+    self, BranchFilter, CommitDetail, Divergence, GraphCell, GraphRow, RefKind, ShortStat,
+    classify_ref,
 };
+use herdr_sidebar::graphlabels::{self, LabelKind, Placed, RowState};
+use herdr_sidebar::graphsemantic::{self, Entry, Roles, Semantics};
 use herdr_sidebar::ui::{draw_scrollbar, hits, is_light, palette, selection_style};
 
 /// How often HEAD and the refs are checked for movement.
@@ -31,14 +45,30 @@ const POLL_EVERY: Duration = Duration::from_secs(2);
 const PAGE_COMMITS: usize = 200;
 /// Terminal rows per commit at least: the node row and the subject row.
 const ROW_HEIGHT: u16 = 2;
-/// A subject wraps onto at most this many rows before it is cut.
-const MAX_SUBJECT_LINES: usize = 3;
 /// Commits one wheel notch moves.
 const WHEEL_COMMITS: usize = 2;
+/// How long the cursor rests before the inspector asks for a commit's size.
+const STAT_AFTER: Duration = Duration::from_millis(300);
 
+/// The node `layout_graph` draws; the view swaps in a glyph per role.
 const NODE: char = '●';
 /// HEAD's node: a different shape, not only a different color.
 const HEAD_NODE: char = '◉';
+/// A merge's node.
+const MERGE_NODE: char = '◆';
+/// A commit with no structural role: small and dim.
+const PLAIN_NODE: char = '•';
+/// A folded run of plain commits.
+const FOLD_NODE: char = '⋮';
+/// Blank columns left of the graph.
+const GRAPH_LEFT: usize = 1;
+/// Blank columns between the graph and its labels.
+const LABEL_GAP: usize = 2;
+/// Label columns the graph leaves at least, while it can; past that, extra
+/// lanes are cut with `…` (the inspector still describes every commit).
+const MIN_LABEL_ROOM: usize = 12;
+/// Fewer label columns than this and the graph draws alone.
+const MIN_LABELS: usize = 4;
 /// Below a commit whose parent is outside the loaded history.
 const BOUNDARY: char = '┆';
 const LANE_OVERFLOW: char = '…';
@@ -65,6 +95,38 @@ struct Loaded {
     signature: Option<String>,
     /// `None`: nothing moved since the last load.
     rows: Option<Result<Vec<GraphRow>, String>>,
+    /// Upstream distances, read with every reload of `rows`.
+    divergence: HashMap<String, Divergence>,
+}
+
+/// How much the graph says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// Only structural nodes; plain linear runs folded.
+    Overview,
+    /// Every node; structural labels and the cursor's context.
+    #[default]
+    Semantic,
+    /// Every node and every subject.
+    Detailed,
+}
+
+impl ViewMode {
+    fn next(self) -> ViewMode {
+        match self {
+            ViewMode::Semantic => ViewMode::Detailed,
+            ViewMode::Detailed => ViewMode::Overview,
+            ViewMode::Overview => ViewMode::Semantic,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ViewMode::Overview => "overview",
+            ViewMode::Semantic => "semantic",
+            ViewMode::Detailed => "detailed",
+        }
+    }
 }
 
 /// The bottom strip grown to the whole commit (Enter).
@@ -99,6 +161,26 @@ pub struct GraphView {
     rows: Vec<GraphRow>,
     /// Rows with a parent outside the loaded history.
     boundary: Vec<bool>,
+    /// Roles, chains and lane count of `rows`: computed once per load.
+    semantics: Semantics,
+    divergence: HashMap<String, Divergence>,
+    mode: ViewMode,
+    /// The lines drawn: every row, or (Overview) rows and folds.
+    entries: Vec<Entry>,
+    /// For each row, the entry showing it.
+    entry_of: Vec<usize>,
+    /// The cursor is on the fold that starts at `selected`.
+    on_fold: bool,
+    /// Chains opened with `z`, by their first commit.
+    opened: HashSet<String>,
+    /// Commits Overview shows although plain: the selection it was entered
+    /// with, so switching modes never hides the selected commit.
+    pinned: HashSet<String>,
+    /// Commit sizes for the inspector, loaded once each.
+    stats: HashMap<String, Result<ShortStat, String>>,
+    stat_job: Option<(String, Receiver<Result<ShortStat, String>>)>,
+    /// When the selection last moved.
+    moved_at: Instant,
     error: Option<String>,
     signature: Option<String>,
     job: Option<Receiver<Loaded>>,
@@ -120,8 +202,10 @@ pub struct GraphView {
     strip: Rect,
     title: Rect,
     filter_zone: (u16, u16),
+    mode_zone: (u16, u16),
+    /// The entry under the mouse.
     hovered: Option<usize>,
-    /// Screen rows `[start, end)` of each commit drawn last frame.
+    /// Screen rows `[start, end)` of each entry drawn last frame.
     drawn: Vec<(u16, u16, usize)>,
     /// Commits that fully fit, and the furthest scroll, from the last draw.
     fit: Option<usize>,
@@ -143,6 +227,17 @@ impl GraphView {
             limit: PAGE_COMMITS,
             rows: Vec::new(),
             boundary: Vec::new(),
+            semantics: Semantics::default(),
+            divergence: HashMap::new(),
+            mode: ViewMode::default(),
+            entries: Vec::new(),
+            entry_of: Vec::new(),
+            on_fold: false,
+            opened: HashSet::new(),
+            pinned: HashSet::new(),
+            stats: HashMap::new(),
+            stat_job: None,
+            moved_at: Instant::now(),
             error: None,
             signature: None,
             job: None,
@@ -160,6 +255,7 @@ impl GraphView {
             strip: Rect::default(),
             title: Rect::default(),
             filter_zone: (0, 0),
+            mode_zone: (0, 0),
             hovered: None,
             drawn: Vec::new(),
             fit: None,
@@ -207,6 +303,7 @@ impl GraphView {
                 Err(TryRecvError::Empty) => {}
             }
         }
+        self.tick_stats();
         if self.wants_more() {
             self.limit += PAGE_COMMITS;
             self.request(true);
@@ -215,11 +312,48 @@ impl GraphView {
         }
     }
 
-    /// The loaded history is full and its end is (nearly) on screen.
+    /// Take a finished commit size; once the cursor has rested on a commit
+    /// whose size is unknown, ask for it in the background. Never on a key.
+    fn tick_stats(&mut self) {
+        if let Some((hash, rx)) = &self.stat_job {
+            match rx.try_recv() {
+                Ok(stat) => {
+                    self.stats.insert(hash.clone(), stat);
+                    self.stat_job = None;
+                }
+                Err(TryRecvError::Disconnected) => self.stat_job = None,
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        if self.on_fold || self.moved_at.elapsed() < STAT_AFTER {
+            return;
+        }
+        let (Some(root), Some(row)) = (self.root.clone(), self.rows.get(self.selected)) else {
+            return;
+        };
+        let hash = row.commit.hash.clone();
+        if self.stats.contains_key(&hash) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted = hash.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(gitgraph::shortstat(&root, &wanted));
+        });
+        self.stat_job = Some((hash, rx));
+    }
+
+    /// The loaded history is full and its end is (nearly) on screen. In
+    /// Overview, where folds make a few hundred commits fit on one page,
+    /// only when the cursor reaches the last line: otherwise every tick
+    /// would load another page until the whole history was in.
     fn wants_more(&self) -> bool {
-        self.job.is_none()
-            && self.rows.len() >= self.limit
-            && self.scroll + self.page() + 5 >= self.rows.len()
+        let at_end = if self.mode == ViewMode::Overview {
+            self.selected_entry() + 1 >= self.entries.len()
+        } else {
+            self.scroll + self.page() + 5 >= self.entries.len()
+        };
+        self.job.is_none() && self.rows.len() >= self.limit && at_end
     }
 
     /// Start a background check (and reload when something moved, or `force`).
@@ -235,10 +369,14 @@ impl GraphView {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let root = gitgraph::repo_root(&dir);
+            let mut divergence = HashMap::new();
             let (signature, rows) = match &root {
                 Ok(root) => match gitgraph::signature(root) {
                     Ok(sig) if previous.as_ref() == Some(&sig) => (Some(sig), None),
-                    Ok(sig) => (Some(sig), Some(gitgraph::load(root, &filter, limit))),
+                    Ok(sig) => {
+                        divergence = gitgraph::divergence(root);
+                        (Some(sig), Some(gitgraph::load(root, &filter, limit)))
+                    }
                     Err(e) => (None, Some(Err(e))),
                 },
                 Err(_) => (None, None),
@@ -250,6 +388,7 @@ impl GraphView {
                 root,
                 signature,
                 rows,
+                divergence,
             });
         });
         self.job = Some(rx);
@@ -275,6 +414,9 @@ impl GraphView {
                     self.selected_hash = None;
                     self.scroll = 0;
                     self.snap = true;
+                    self.stats.clear();
+                    self.opened.clear();
+                    self.pinned.clear();
                 }
                 self.root = Some(root);
                 self.signature = loaded.signature;
@@ -282,6 +424,7 @@ impl GraphView {
                     None => {}
                     Some(Ok(rows)) => {
                         self.error = None;
+                        self.divergence = loaded.divergence;
                         self.set_rows(rows);
                     }
                     Some(Err(e)) => {
@@ -305,7 +448,9 @@ impl GraphView {
             })
             .collect();
         self.rows = rows;
-        // Keep the selected commit by its hash.
+        self.semantics = Semantics::analyze(&self.rows);
+        // Keep the selected commit by its hash; when it is gone, stay at
+        // the same place in the history.
         let kept = self
             .selected_hash
             .as_deref()
@@ -314,25 +459,183 @@ impl GraphView {
             .unwrap_or(self.selected)
             .min(self.rows.len().saturating_sub(1));
         self.selected_hash = self.rows.get(self.selected).map(|r| r.commit.hash.clone());
+        let hashes: HashSet<&str> = self.rows.iter().map(|r| r.commit.hash.as_str()).collect();
+        self.opened.retain(|h| hashes.contains(h.as_str()));
+        self.pinned.retain(|h| hashes.contains(h.as_str()));
         self.rematch();
         self.refresh_expanded();
     }
 
+    /// Rebuild the drawn lines: on a load, a search, a mode change or `z`,
+    /// never on cursor movement.
+    fn rebuild_entries(&mut self) {
+        let rows = &self.rows;
+        let matched: HashSet<usize> = self.search.matches.iter().copied().collect();
+        let keep =
+            |row: usize| matched.contains(&row) || self.pinned.contains(&rows[row].commit.hash);
+        let opened = |chain: usize| {
+            self.semantics
+                .chain_start(chain)
+                .is_some_and(|start| self.opened.contains(&rows[start].commit.hash))
+        };
+        self.entries = graphsemantic::entries(
+            rows.len(),
+            &self.semantics,
+            self.mode == ViewMode::Overview,
+            keep,
+            opened,
+        );
+        self.entry_of = graphsemantic::entry_of_row(rows.len(), &self.entries);
+        if self.rows.is_empty() {
+            self.on_fold = false;
+            return;
+        }
+        self.place_cursor(self.selected);
+    }
+
+    /// Put the cursor on the entry showing `row`: the commit itself, or
+    /// the fold hiding it.
+    fn place_cursor(&mut self, row: usize) {
+        let row = row.min(self.rows.len().saturating_sub(1));
+        let entry = self.entry_of.get(row).and_then(|&e| self.entries.get(e));
+        match entry {
+            Some(Entry::Fold { rows, .. }) => {
+                self.selected = rows[0];
+                self.on_fold = true;
+            }
+            _ => {
+                self.selected = row;
+                self.on_fold = false;
+            }
+        }
+        self.selected_hash = self.rows.get(self.selected).map(|r| r.commit.hash.clone());
+    }
+
+    /// The entry the cursor is on.
+    fn selected_entry(&self) -> usize {
+        self.entry_of.get(self.selected).copied().unwrap_or(0)
+    }
+
+    /// Select `index` in the history (a search match, an end, HEAD, …).
     fn select(&mut self, index: usize) {
         if self.rows.is_empty() {
             return;
         }
-        self.selected = index.min(self.rows.len() - 1);
-        self.selected_hash = Some(self.rows[self.selected].commit.hash.clone());
+        self.place_cursor(index);
+        self.moved();
+    }
+
+    /// Drop the search. In Overview, its matches fold away again, but the
+    /// selected commit stays where it is.
+    fn clear_search(&mut self) {
+        if self.mode == ViewMode::Overview
+            && !self.on_fold
+            && let Some(row) = self.rows.get(self.selected)
+        {
+            self.pinned.insert(row.commit.hash.clone());
+        }
+        self.search = Search::default();
+        self.rebuild_entries();
+    }
+
+    fn select_entry(&mut self, entry: usize) {
+        let Some(row) = self
+            .entries
+            .get(entry.min(self.entries.len().saturating_sub(1)))
+            .map(Entry::row)
+        else {
+            return;
+        };
+        self.select(row);
+    }
+
+    fn moved(&mut self) {
         self.snap = true;
+        self.moved_at = Instant::now();
         self.refresh_expanded();
     }
 
     fn step(&mut self, delta: isize) {
-        self.select(self.selected.saturating_add_signed(delta));
+        self.select_entry(self.selected_entry().saturating_add_signed(delta));
     }
 
-    /// Commits that fit in the list.
+    /// The next (or previous) HEAD, branch, tag, merge or fork.
+    fn step_structural(&mut self, forward: bool) {
+        let structural = &self.semantics.structural;
+        let at = self.selected;
+        let target = if forward {
+            structural.iter().copied().find(|&r| r > at)
+        } else {
+            structural.iter().rev().copied().find(|&r| r < at)
+        };
+        if let Some(row) = target {
+            self.select(row);
+        }
+    }
+
+    fn jump_head(&mut self) {
+        if let Some(row) =
+            (0..self.rows.len()).find(|&r| self.semantics.role(r).contains(Roles::HEAD))
+        {
+            self.select(row);
+        }
+    }
+
+    fn cycle_mode(&mut self) {
+        self.set_mode(self.mode.next());
+    }
+
+    /// Switch modes keeping the selected commit, and its place on screen.
+    fn set_mode(&mut self, mode: ViewMode) {
+        if mode == self.mode {
+            return;
+        }
+        let offset = self.selected_entry().saturating_sub(self.scroll);
+        self.mode = mode;
+        self.pinned.clear();
+        if mode == ViewMode::Overview
+            && let Some(row) = self.rows.get(self.selected)
+        {
+            self.pinned.insert(row.commit.hash.clone());
+        }
+        self.rebuild_entries();
+        self.scroll = self.selected_entry().saturating_sub(offset);
+        self.snap = true;
+    }
+
+    /// `z`: open the fold under the cursor, or close the opened (or pinned)
+    /// run the selected commit belongs to.
+    fn toggle_fold(&mut self) {
+        if self.mode != ViewMode::Overview || self.rows.is_empty() {
+            return;
+        }
+        let Some(chain) = self
+            .semantics
+            .chain_of
+            .get(self.selected)
+            .copied()
+            .flatten()
+        else {
+            return;
+        };
+        let Some(start) = self.semantics.chain_start(chain) else {
+            return;
+        };
+        let start_hash = self.rows[start].commit.hash.clone();
+        if self.on_fold {
+            self.opened.insert(start_hash);
+        } else {
+            self.opened.remove(&start_hash);
+            for &row in &self.semantics.chains[chain] {
+                self.pinned.remove(&self.rows[row].commit.hash);
+            }
+        }
+        let row = self.selected;
+        self.rebuild_entries();
+        self.select(row);
+    }
+
+    /// Lines that fit in the list.
     fn page(&self) -> usize {
         self.fit
             .unwrap_or(usize::from(self.list.height / ROW_HEIGHT))
@@ -341,25 +644,35 @@ impl GraphView {
 
     fn max_scroll(&self) -> usize {
         self.max_scroll_cache
-            .unwrap_or_else(|| self.rows.len().saturating_sub(self.page()))
+            .unwrap_or_else(|| self.entries.len().saturating_sub(self.page()))
     }
 
-    /// The commit the bottom panel describes: the one under the mouse,
-    /// else the focused one.
-    fn preview_index(&self) -> Option<usize> {
+    /// The entry the inspector describes: the one under the mouse, else
+    /// the selected one.
+    fn preview_entry(&self) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
         if self.expanded.is_some() {
-            return (self.selected < self.rows.len()).then_some(self.selected);
+            return Some(self.selected_entry());
         }
         self.hovered
-            .filter(|&i| i < self.rows.len())
-            .or((self.selected < self.rows.len()).then_some(self.selected))
+            .filter(|&i| i < self.entries.len())
+            .or(Some(self.selected_entry()))
     }
 
     fn selected_row(&self) -> Option<&GraphRow> {
+        if self.on_fold {
+            return None;
+        }
         self.rows.get(self.selected)
     }
 
     fn toggle_expanded(&mut self) {
+        if self.on_fold {
+            self.toggle_fold();
+            return;
+        }
         if self.expanded.is_some() {
             self.expanded = None;
         } else {
@@ -387,11 +700,16 @@ impl GraphView {
         });
     }
 
-    /// While the full details show, they follow the selection.
+    /// While the full details show, they follow the selection (and close
+    /// on a fold, which has no message to show).
     fn refresh_expanded(&mut self) {
         let Some(expanded) = &self.expanded else {
             return;
         };
+        if self.on_fold {
+            self.expanded = None;
+            return;
+        }
         if self.selected_hash.as_deref() != Some(expanded.hash.as_str()) {
             self.open_expanded();
         }
@@ -432,6 +750,7 @@ impl GraphView {
                 .filter(|&i| gitgraph::matches_query(&self.rows[i], query))
                 .collect()
         };
+        self.rebuild_entries();
     }
 
     /// Select the next (or previous) match, wrapping; `from_here` counts
@@ -484,8 +803,10 @@ impl GraphView {
             " d diff · y copy · esc close"
         } else if !self.search.matches.is_empty() {
             " n/N next · esc clear"
+        } else if self.mode == ViewMode::Overview {
+            " z fold · v view · / find"
         } else {
-            " ⏎ detail · / find · f scope"
+            " ⏎ detail · / find · v view"
         }
     }
 
@@ -494,9 +815,7 @@ impl GraphView {
         let pending_g = std::mem::take(&mut self.pending_g);
         if self.search.editing {
             match key.code {
-                KeyCode::Esc => {
-                    self.search = Search::default();
-                }
+                KeyCode::Esc => self.clear_search(),
                 KeyCode::Enter => self.search.editing = false,
                 KeyCode::Backspace => {
                     self.search.query.pop();
@@ -556,12 +875,20 @@ impl GraphView {
             }
         }
         let half = (self.page() / 2).max(1) as isize;
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            KeyCode::Down if shift => self.step_structural(true),
+            KeyCode::Up if shift => self.step_structural(false),
+            KeyCode::Char('}') => self.step_structural(true),
+            KeyCode::Char('{') => self.step_structural(false),
+            KeyCode::Char('v') => self.cycle_mode(),
+            KeyCode::Char('z') => self.toggle_fold(),
+            KeyCode::Char('H') => self.jump_head(),
             KeyCode::Esc | KeyCode::Char('q') => {
                 if self.search.query.is_empty() {
                     return GraphAction::Close;
                 }
-                self.search = Search::default();
+                self.clear_search();
             }
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
@@ -595,7 +922,7 @@ impl GraphView {
         GraphAction::None
     }
 
-    /// The commit drawn at screen row `y`, if any.
+    /// The entry drawn at screen row `y`, if any.
     fn commit_at(&self, y: u16) -> Option<usize> {
         if y < self.list.y || y >= self.list.bottom() {
             return None;
@@ -661,20 +988,22 @@ impl GraphView {
                 if hits(self.title, x, y) {
                     if x >= self.filter_zone.0 && x < self.filter_zone.1 {
                         self.open_picker();
+                    } else if x >= self.mode_zone.0 && x < self.mode_zone.1 {
+                        self.cycle_mode();
                     } else {
                         self.search.editing = true;
                     }
                 } else if let Some(index) = self.commit_at(y) {
-                    if index == self.selected {
+                    if index == self.selected_entry() {
                         self.toggle_expanded();
                     } else {
-                        self.select(index);
+                        self.select_entry(index);
                     }
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some(index) = self.commit_at(y) {
-                    self.select(index);
+                    self.select_entry(index);
                     return self.show_selected();
                 }
             }
@@ -689,25 +1018,18 @@ impl GraphView {
         }
         let title = Rect::new(area.x, area.y, area.width, 1);
         let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
-        // The message sits below the graph: the previewed commit's refs,
-        // subject and hash · author · age, or most of the pane expanded.
-        let preview = self.preview_index().map_or(0, |i| {
-            preview_lines(
-                &self.rows[i],
-                usize::from(body.width).saturating_sub(2),
-                now(),
-            )
-            .len() as u16
-        });
+        // The inspector keeps one height whatever the commit says, so
+        // moving the cursor never resizes the graph above it.
         let strip_height = if self.expanded.is_some() {
             (body.height * 3 / 5)
                 .max(6)
                 .min(body.height.saturating_sub(4))
-        } else if body.height >= 10 && preview > 0 {
-            (preview + 1).min(body.height / 3)
-        } else {
+        } else if self.rows.is_empty() {
             0
+        } else {
+            1 + inspector_rows(body.height)
         };
+        let strip_height = if strip_height == 1 { 0 } else { strip_height };
         let list = Rect::new(body.x, body.y, body.width, body.height - strip_height);
         let strip = Rect::new(body.x, list.bottom(), body.width, strip_height);
         self.title = title;
@@ -730,68 +1052,99 @@ impl GraphView {
 
         let width = usize::from(list.width.saturating_sub(1));
         let height = usize::from(list.height);
-        // One lane count for the whole history, so the centered graph
-        // never shifts sideways while scrolling.
-        let lanes = self
-            .rows
-            .iter()
-            .map(|r| r.cells.len().max(r.below.len()))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, lane_cap(width));
-        let rows_of = |_: usize, _: usize| usize::from(ROW_HEIGHT);
-        let lanes_from = |_: usize| lanes;
+        let per = usize::from(ROW_HEIGHT);
+        let fits = (height / per).max(1);
+        let selected = self.selected_entry();
         if self.snap {
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            } else {
-                let lanes = lanes_from(self.scroll);
-                while self.scroll < self.selected
-                    && (self.scroll..=self.selected)
-                        .map(|i| rows_of(i, lanes))
-                        .sum::<usize>()
-                        > height
-                {
-                    self.scroll += 1;
-                }
+            if selected < self.scroll {
+                self.scroll = selected;
+            } else if selected >= self.scroll + fits {
+                self.scroll = selected + 1 - fits;
             }
             self.snap = false;
         }
-        // The furthest scroll that still fills the list.
-        let end_lanes = lanes_from(self.rows.len().saturating_sub(height));
-        let (mut first, mut used) = (self.rows.len(), 0);
-        while first > 0 && used + rows_of(first - 1, end_lanes) <= height {
-            used += rows_of(first - 1, end_lanes);
-            first -= 1;
-        }
-        self.max_scroll_cache = Some(first);
-        self.scroll = self.scroll.min(first);
+        let max_scroll = self.entries.len().saturating_sub(fits);
+        self.max_scroll_cache = Some(max_scroll);
+        self.scroll = self.scroll.min(max_scroll);
 
-        let matched: HashSet<usize> = self.search.matches.iter().copied().collect();
+        let visible = self.scroll..self.entries.len().min(self.scroll + fits + 1);
+        // The graph is as wide as the lanes on screen, so a wide stretch of
+        // history far away does not push the labels right. Rows have one
+        // height and the scroll moves only when the cursor leaves the page,
+        // so moving the cursor within it never moves the label column.
+        let needed = self.entries[visible.clone()]
+            .iter()
+            .map(|e| {
+                let row = &self.rows[e.row()];
+                row.cells.len().max(row.below.len())
+            })
+            .max()
+            .unwrap_or(1);
+        let (lanes, label_room) = fit_lanes(width, needed);
+        // Commit lines around the cursor, by display order: distance 1 or 2.
+        let commit_lines_shown: Vec<usize> = (visible.start.saturating_sub(2)
+            ..self.entries.len().min(visible.end + 2))
+            .filter(|&e| matches!(self.entries[e], Entry::Commit(_)))
+            .collect();
+        let cursor_at = commit_lines_shown.iter().position(|&e| e == selected);
+        let near = |entry: usize| -> Option<u8> {
+            let at = cursor_at?;
+            let here = commit_lines_shown.iter().position(|&e| e == entry)?;
+            match at.abs_diff(here) {
+                d @ 1..=2 => Some(d as u8),
+                _ => None,
+            }
+        };
         let mut lines = Vec::with_capacity(height);
         self.drawn.clear();
         let mut fit = 0;
-        for index in self.scroll..self.rows.len() {
+        for index in visible {
             if lines.len() >= height {
                 break;
             }
-            // Focus is on the node, not the row: no row background.
-            let style = Style::default();
+            let entry = &self.entries[index];
+            let row_index = entry.row();
+            let row = &self.rows[row_index];
+            let is_selected = index == selected;
+            let matched =
+                matches!(entry, Entry::Commit(r) if self.search.matches.binary_search(r).is_ok());
+            let (role, hidden) = match entry {
+                Entry::Commit(r) => (self.semantics.role(*r), None),
+                Entry::Fold { rows, .. } => (Roles::default(), Some(rows.len())),
+            };
             let look = RowLook {
                 lanes,
                 width,
-                offset: graph_offset(width, lanes),
-                boundary: self.boundary.get(index).copied().unwrap_or(false),
-                selected: index == self.selected,
+                boundary: hidden.is_none()
+                    && self.boundary.get(row_index).copied().unwrap_or(false),
+                selected: is_selected,
                 hovered: self.hovered == Some(index),
-                matched: matched.contains(&index),
+                matched,
+                role,
+                fold: hidden,
+            };
+            let labels = if label_room < MIN_LABELS {
+                Vec::new()
+            } else if let Some(hidden) = hidden {
+                graphlabels::layout(graphlabels::fold_candidates(hidden), label_room)
+            } else {
+                let state = RowState {
+                    selected: is_selected,
+                    matched,
+                    near: if self.mode == ViewMode::Detailed {
+                        None
+                    } else {
+                        near(index)
+                    },
+                    detailed: self.mode == ViewMode::Detailed,
+                };
+                graphlabels::layout(
+                    graphlabels::candidates(row, role, state, &self.divergence),
+                    label_room,
+                )
             };
             let start = lines.len();
-            lines.extend(
-                commit_lines(&self.rows[index], &look)
-                    .into_iter()
-                    .map(|line| line.style(style)),
-            );
+            lines.extend(commit_lines(row, &look, &labels));
             if lines.len() <= height {
                 fit += 1;
             }
@@ -802,7 +1155,7 @@ impl GraphView {
         lines.truncate(height);
         self.fit = Some(fit);
         frame.render_widget(Paragraph::new(lines), list);
-        draw_scrollbar(frame, list, self.rows.len(), fit.max(1), self.scroll);
+        draw_scrollbar(frame, list, self.entries.len(), fit.max(1), self.scroll);
         self.draw_strip(frame, strip, width);
         self.draw_picker(frame, list);
     }
@@ -831,15 +1184,26 @@ impl GraphView {
             ]);
             frame.render_widget(Paragraph::new(line), area);
             self.filter_zone = (0, 0);
+            self.mode_zone = (0, 0);
             return;
         }
-        let right = if !self.loaded_once {
+        let count = if !self.loaded_once {
             "… ".to_string()
         } else if self.rows.len() >= self.limit {
             format!("{}+ ", self.rows.len())
         } else {
             format!("{} ", self.rows.len())
         };
+        // The mode, spelled out when there is room, else its initial.
+        let full = self.mode.name();
+        let mode = if width >= 7 + 6 + full.width() + 1 + count.width() + 4 {
+            full.to_string()
+        } else {
+            full.chars()
+                .next()
+                .map_or(String::new(), |c| c.to_uppercase().collect())
+        };
+        let right = format!("{mode} {count}");
         let label = truncate(
             &format!("{} ▾", self.filter.label()),
             width.saturating_sub(right.width() + 9),
@@ -847,22 +1211,27 @@ impl GraphView {
         let start = area.x + 7;
         self.filter_zone = (start, start + label.width() as u16);
         let pad = width.saturating_sub(7 + label.width() + right.width());
+        let mode_start = area.x + (7 + label.width() + pad) as u16;
+        self.mode_zone = (mode_start, mode_start + mode.width() as u16);
         let line = Line::from(vec![
             Span::styled(" Graph ", Style::default().bold()),
             Span::styled(label, Style::default().fg(colors.header_accent)),
             Span::raw(" ".repeat(pad)),
-            Span::raw(right).dim(),
+            Span::styled(mode, Style::default().fg(colors.accent)),
+            Span::raw(" "),
+            Span::raw(count).dim(),
         ]);
         frame.render_widget(Paragraph::new(line), area);
     }
 
-    /// The bottom strip: a rule over the selected commit's hash, author
-    /// and age; expanded, its whole message and changed files.
+    /// The inspector: a rule over the previewed commit's refs, subject,
+    /// hash · author · age and size; expanded, its whole message and
+    /// changed files.
     fn draw_strip(&mut self, frame: &mut Frame, area: Rect, width: usize) {
         if area.height == 0 {
             return;
         }
-        let Some(row) = self.preview_index().map(|i| &self.rows[i]) else {
+        let Some(entry) = self.preview_entry() else {
             return;
         };
         let colors = palette();
@@ -871,23 +1240,36 @@ impl GraphView {
             Style::default().fg(colors.accent).dim(),
         );
         let Some(expanded) = &mut self.expanded else {
+            let rows = usize::from(area.height - 1);
+            let room = usize::from(area.width).saturating_sub(2);
+            let body = match &self.entries[entry] {
+                Entry::Commit(r) => {
+                    let row = &self.rows[*r];
+                    let stat = if entry == self.selected_entry() {
+                        StatLine::from(self.stats.get(&row.commit.hash), self.stat_job.is_some())
+                    } else {
+                        StatLine::Unknown
+                    };
+                    inspector_lines(row, rows, room, now(), stat)
+                }
+                Entry::Fold { rows: hidden, .. } => {
+                    fold_inspector_lines(&self.rows, hidden, rows, room)
+                }
+            };
             let mut lines = vec![rule];
-            lines.extend(
-                preview_lines(row, usize::from(area.width).saturating_sub(2), now())
-                    .into_iter()
-                    .map(|line| {
-                        let mut spans = vec![Span::raw(" ")];
-                        spans.extend(line.spans);
-                        Line::from(spans).style(line.style)
-                    }),
-            );
+            lines.extend(body.into_iter().map(|line| {
+                let mut spans = vec![Span::raw(" ")];
+                spans.extend(line.spans);
+                Line::from(spans).style(line.style)
+            }));
             frame.render_widget(Paragraph::new(lines), area);
             return;
         };
+        let row = self.rows.get(self.selected);
         let mut lines = vec![rule];
         let body: Vec<Line> = match &expanded.detail {
             None => vec![Line::raw(" loading…").dim()],
-            Some(detail) => detail_lines(Some(row), detail, width.saturating_sub(1))
+            Some(detail) => detail_lines(row, detail, width.saturating_sub(1))
                 .into_iter()
                 .map(|line| {
                     let mut spans = vec![Span::raw(" ")];
@@ -961,15 +1343,26 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// At most this many lanes: the graph has the whole width, two cells
-/// a lane.
-fn lane_cap(width: usize) -> usize {
-    width.div_ceil(2).clamp(1, 40)
+/// Lanes to draw for `needed` visible lanes in `width` columns,
+/// and the columns left for labels. The graph keeps [`MIN_LABEL_ROOM`]
+/// label columns while it can (extra lanes are cut with `…`); in a dock
+/// too narrow for even three lanes and labels, it draws alone.
+fn fit_lanes(width: usize, needed: usize) -> (usize, usize) {
+    let needed = needed.max(1);
+    let room = |lanes: usize| width.saturating_sub(label_x(lanes));
+    let with_labels = width.saturating_sub(GRAPH_LEFT + LABEL_GAP + MIN_LABEL_ROOM + 1) / 2;
+    if needed <= with_labels || (with_labels >= 3 && room(with_labels) >= MIN_LABEL_ROOM) {
+        let lanes = needed.min(with_labels.max(1));
+        return (lanes, room(lanes));
+    }
+    // Graph only, the whole width.
+    let lanes = needed.min((width.saturating_sub(GRAPH_LEFT)).div_ceil(2).clamp(1, 40));
+    (lanes, room(lanes))
 }
 
-/// Blank columns left of a centered graph of `lanes` lanes.
-fn graph_offset(width: usize, lanes: usize) -> usize {
-    width.saturating_sub(lanes * 2 - 1) / 2
+/// The first label column for a graph of `lanes` lanes.
+fn label_x(lanes: usize) -> usize {
+    GRAPH_LEFT + lanes * 2 - 1 + LABEL_GAP
 }
 
 /// git-graph-tui's lane colors (VS Code Git Graph's `git-graph.graph.colours`):
@@ -1168,15 +1561,8 @@ fn graph_spans(cells: &[GraphCell]) -> Vec<Span<'static>> {
         .collect()
 }
 
-fn is_head(row: &GraphRow) -> bool {
-    row.commit
-        .refs
-        .iter()
-        .any(|r| classify_ref(r).0 == RefKind::Head)
-}
-
 /// Refs in the order they deserve the room: HEAD's branch, local branches,
-/// remote branches, tags.
+/// remote branches, tags, the rest.
 fn ordered_refs(refs: &[String]) -> Vec<(RefKind, &str)> {
     let mut refs: Vec<(RefKind, &str)> = refs.iter().map(|r| classify_ref(r)).collect();
     refs.sort_by_key(|(kind, _)| match kind {
@@ -1184,48 +1570,63 @@ fn ordered_refs(refs: &[String]) -> Vec<(RefKind, &str)> {
         RefKind::Local => 1,
         RefKind::Remote => 2,
         RefKind::Tag => 3,
+        RefKind::Other => 4,
     });
     refs
 }
 
-/// How one commit is drawn.
+/// How one line of the graph is drawn.
 struct RowLook {
     lanes: usize,
     /// Columns for the row (the scrollbar column excluded).
     width: usize,
-    /// Blank columns before the graph, which centers it.
-    offset: usize,
     boundary: bool,
-    /// The focused commit: its node is filled.
+    /// The cursor's line: its node filled, its row lit, its subject bold.
     selected: bool,
     hovered: bool,
     matched: bool,
+    role: Roles,
+    /// A fold: how many commits it hides.
+    fold: Option<usize>,
 }
 
-/// The subject wrapped to `room` columns: at most [`MAX_SUBJECT_LINES`]
-/// rows, the last cut with `…` when it still does not fit.
-fn subject_lines(subject: &str, room: usize) -> Vec<String> {
+/// The node glyph for a commit's roles: shape says what it is, so the
+/// hierarchy survives a terminal without color.
+fn node_glyph(role: Roles, fold: bool) -> char {
+    if fold {
+        FOLD_NODE
+    } else if role.contains(Roles::HEAD) {
+        HEAD_NODE
+    } else if role.contains(Roles::MERGE) {
+        MERGE_NODE
+    } else if role.is_structural()
+        || role.contains(Roles::BOUNDARY)
+        || role.contains(Roles::OTHER_REF)
+    {
+        NODE
+    } else {
+        PLAIN_NODE
+    }
+}
+
+/// The subject wrapped to `room` columns: at most `max` rows, the last cut
+/// with `…` when it still does not fit.
+fn subject_lines(subject: &str, room: usize, max: usize) -> Vec<String> {
     let mut lines = wrap(subject, room.max(1));
-    if lines.len() > MAX_SUBJECT_LINES {
-        let rest = lines[MAX_SUBJECT_LINES - 1..].join(" ");
-        lines.truncate(MAX_SUBJECT_LINES - 1);
+    if lines.len() > max {
+        let rest = lines[max - 1..].join(" ");
+        lines.truncate(max - 1);
         lines.push(truncate(&format!("{rest}…"), room));
     }
     lines
 }
 
-/// The graph alone, centered: the node row, then the lanes running on
-/// below it. Every line is exactly `look.width` columns; the words go to
-/// the panel under the graph.
-fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
-    let mut node_cells = row.clipped_cells(look.lanes);
-    if is_head(row) {
-        for cell in &mut node_cells {
-            if is_node(cell.ch) {
-                cell.ch = HEAD_NODE;
-            }
-        }
-    }
+/// The line's two rows: the node with its labels, then the lanes running
+/// on below. Both are exactly `look.width` columns; the graph starts at
+/// [`GRAPH_LEFT`] and the labels at [`label_x`], so a label can never sit
+/// on an edge.
+fn commit_lines(row: &GraphRow, look: &RowLook, labels: &[Placed]) -> Vec<Line<'static>> {
+    let node_cells = row.clipped_cells(look.lanes);
     let mut below = clip(&row.below, look.lanes);
     if look.boundary
         && let Some(lane) = row.cells.iter().position(|c| is_node(c.ch))
@@ -1245,58 +1646,220 @@ fn commit_lines(row: &GraphRow, look: &RowLook) -> Vec<Line<'static>> {
         .iter()
         .find(|c| is_node(c.ch))
         .map_or(LANES_DARK[0], |c| lane_color(c.color));
+    let glyph = node_glyph(look.role, look.fold.is_some());
     let node_style = if look.selected {
         // Filled with its lane's color: shape and brightness change.
-        Some(
-            Style::default()
-                .fg(node_color)
-                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-        )
+        Style::default()
+            .fg(node_color)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else if look.matched {
-        Some(
-            Style::default()
-                .fg(ink().tag)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        )
+        Style::default()
+            .fg(ink().tag)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else if look.hovered {
-        Some(
-            Style::default()
-                .fg(node_color)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        )
+        Style::default()
+            .fg(node_color)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else if glyph == PLAIN_NODE || glyph == FOLD_NODE {
+        Style::default().fg(node_color).add_modifier(Modifier::DIM)
     } else {
-        None
+        Style::default().fg(node_color).add_modifier(Modifier::BOLD)
     };
     let graph_width = look.lanes * 2 - 1;
-    let line = |cells: &[GraphCell], restyle: bool| {
-        let mut spans = vec![Span::raw(" ".repeat(look.offset))];
-        spans.extend(graph_spans(&widen(cells, look.lanes)).into_iter().map(
-            |span| match node_style {
-                Some(style) if restyle && span.content.chars().any(is_node) => {
-                    Span::styled(span.content, style)
-                }
-                _ => span,
-            },
-        ));
-        spans.push(Span::raw(
-            " ".repeat(look.width.saturating_sub(look.offset + graph_width)),
-        ));
-        Line::from(spans)
+    let graph = |cells: &[GraphCell], node: bool| {
+        let mut spans = vec![Span::raw(" ".repeat(GRAPH_LEFT))];
+        spans.extend(
+            graph_spans(&widen(cells, look.lanes))
+                .into_iter()
+                .map(|span| {
+                    if node && span.content.chars().any(is_node) {
+                        Span::styled(glyph.to_string(), node_style)
+                    } else {
+                        span
+                    }
+                }),
+        );
+        spans
     };
-    vec![line(&node_cells, true), line(&below, false)]
+    let mut top = graph(&node_cells, true);
+    let used = GRAPH_LEFT + graph_width;
+    let x = label_x(look.lanes);
+    if labels.is_empty() || look.width < x {
+        top.push(Span::raw(" ".repeat(look.width.saturating_sub(used))));
+    } else {
+        top.push(Span::raw(" ".repeat(x - used)));
+        let mut room = look.width - x;
+        for (i, label) in labels.iter().enumerate() {
+            let gap = usize::from(i > 0);
+            let text = graphlabels::truncate(&label.text, room.saturating_sub(gap));
+            if text.is_empty() {
+                break;
+            }
+            if gap > 0 {
+                top.push(Span::raw(" "));
+            }
+            room -= gap + text.width();
+            top.push(Span::styled(
+                text,
+                label_style(label.kind, node_color, look),
+            ));
+        }
+        top.push(Span::raw(" ".repeat(room)));
+    }
+    let mut top = Line::from(top);
+    if look.selected {
+        // The selected line's row is lit across the whole width, the way
+        // every other list in the sidebar marks its selection.
+        top = top.style(selection_style(true));
+    }
+    let mut bottom = graph(&below, false);
+    bottom.push(Span::raw(" ".repeat(look.width.saturating_sub(used))));
+    vec![top, Line::from(bottom)]
 }
 
-/// The panel under the graph: refs, the subject, then hash · author · age.
-fn preview_lines(row: &GraphRow, width: usize, now: i64) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    if !row.commit.refs.is_empty() {
-        let (spans, _) = ref_pills(&row.commit.refs, width, false, node_lane(row));
-        lines.push(Line::from(spans));
+/// A label's style: refs in their lane (HEAD in the accent, tags gold), the
+/// selected subject strongest, the cursor's neighbors fading with distance.
+fn label_style(kind: LabelKind, lane: Color, look: &RowLook) -> Style {
+    let colors = palette();
+    let style = Style::default();
+    let style = match kind {
+        LabelKind::Selected => style.add_modifier(Modifier::BOLD),
+        LabelKind::Head => style
+            .fg(colors.header_accent)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        LabelKind::Local => style.fg(lane).add_modifier(Modifier::BOLD),
+        LabelKind::Remote => style.fg(lane).add_modifier(Modifier::ITALIC),
+        LabelKind::Tag => style.fg(ink().tag),
+        LabelKind::Search => style.fg(ink().tag),
+        LabelKind::Merge => style.add_modifier(Modifier::DIM | Modifier::ITALIC),
+        LabelKind::BranchPoint | LabelKind::More | LabelKind::Fold => {
+            style.add_modifier(Modifier::DIM)
+        }
+        LabelKind::Neighbor { near: 1 } | LabelKind::Detailed => style,
+        LabelKind::Neighbor { .. } => style.add_modifier(Modifier::DIM),
+    };
+    if look.selected && kind == LabelKind::Merge {
+        // On the selected line the merge's subject is the subject.
+        return Style::default().add_modifier(Modifier::BOLD);
     }
-    for text in subject_lines(&row.commit.subject, width) {
-        lines.push(Line::raw(text).bold());
+    style
+}
+
+/// Inspector rows below its rule for a list body of `height` rows: refs,
+/// two subject rows, meta and size when tall; subject and meta when short;
+/// nothing when tiny.
+fn inspector_rows(height: u16) -> u16 {
+    if height >= 18 {
+        5
+    } else if height >= 10 {
+        2
+    } else {
+        0
     }
+}
+
+/// What the inspector knows of a commit's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatLine {
+    Known(ShortStat),
+    Loading,
+    Unknown,
+}
+
+impl StatLine {
+    fn from(stat: Option<&Result<ShortStat, String>>, loading: bool) -> StatLine {
+        match stat {
+            Some(Ok(stat)) => StatLine::Known(*stat),
+            Some(Err(_)) => StatLine::Unknown,
+            None if loading => StatLine::Loading,
+            None => StatLine::Unknown,
+        }
+    }
+}
+
+/// The inspector for a commit, exactly `rows` lines of at most `width`
+/// columns: refs, subject, hash · author · age, size.
+fn inspector_lines(
+    row: &GraphRow,
+    rows: usize,
+    width: usize,
+    now: i64,
+    stat: StatLine,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(rows);
+    if rows >= 5 {
+        if row.commit.refs.is_empty() {
+            lines.push(Line::raw(""));
+        } else {
+            let (spans, _) = ref_pills(&row.commit.refs, width, false, node_lane(row));
+            lines.push(Line::from(spans));
+        }
+    }
+    let subject_rows = if rows >= 5 { 2 } else { 1 };
+    let mut subject = subject_lines(&row.commit.subject, width, subject_rows);
+    subject.resize(subject_rows, String::new());
+    lines.extend(subject.into_iter().map(|t| Line::raw(t).bold()));
     lines.push(meta_line(row, now, width));
+    if rows >= 5 {
+        let ink = ink();
+        lines.push(match stat {
+            StatLine::Known(stat) => {
+                let files = format!(
+                    " · {} file{} changed",
+                    stat.files,
+                    if stat.files == 1 { "" } else { "s" }
+                );
+                let added = format!("+{}", stat.insertions);
+                let deleted = format!(" −{}", stat.deletions);
+                let files = truncate(
+                    &files,
+                    width.saturating_sub(added.width() + deleted.width()),
+                );
+                Line::from(vec![
+                    Span::styled(added, Style::default().fg(ink.added)),
+                    Span::styled(deleted, Style::default().fg(ink.deleted)),
+                    Span::raw(files).dim(),
+                ])
+            }
+            StatLine::Loading => Line::raw("…").dim(),
+            StatLine::Unknown => Line::raw(""),
+        });
+    }
+    lines.truncate(rows);
+    lines
+}
+
+/// The inspector for a fold: how many commits, which range, how to open.
+fn fold_inspector_lines(
+    all: &[GraphRow],
+    hidden: &[usize],
+    rows: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let newest = hidden
+        .first()
+        .map(|&r| all[r].short_hash())
+        .unwrap_or_default();
+    let oldest = hidden
+        .last()
+        .map(|&r| all[r].short_hash())
+        .unwrap_or_default();
+    let mut lines = Vec::with_capacity(rows);
+    if rows >= 5 {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::raw(truncate(&format!("{} commits folded", hidden.len()), width)).bold());
+    if rows >= 5 {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::styled(
+        truncate(&format!("{newest} … {oldest}"), width),
+        Style::default().fg(ink().hash),
+    ));
+    if rows >= 5 {
+        lines.push(Line::raw(truncate("z or ⏎ expand", width)).dim());
+    }
+    lines.truncate(rows);
     lines
 }
 
@@ -1554,6 +2117,11 @@ mod tests {
         }
     }
 
+    fn with_refs(mut n: CommitNode, refs: &[&str]) -> CommitNode {
+        n.refs = refs.iter().map(|s| s.to_string()).collect();
+        n
+    }
+
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
@@ -1562,26 +2130,28 @@ mod tests {
         RowLook {
             lanes,
             width,
-            offset: graph_offset(width, lanes),
             boundary: false,
             selected: false,
             hovered: false,
             matched: false,
+            role: Roles::LOCAL_TIP,
+            fold: None,
         }
     }
 
+    /// The graph columns only, node glyphs normalized to `●`.
     fn graph_of(commits: Vec<CommitNode>, lanes: usize) -> Vec<String> {
         layout_graph(commits)
             .iter()
             .flat_map(|row| {
-                commit_lines(row, &look(lanes, 30))
+                commit_lines(row, &look(lanes, 30), &[])
                     .iter()
                     .map(text)
                     .collect::<Vec<_>>()
             })
             .map(|line| {
                 line.chars()
-                    .skip(graph_offset(30, lanes))
+                    .skip(GRAPH_LEFT)
                     .take(lanes * 2 - 1)
                     .collect::<String>()
             })
@@ -1607,11 +2177,22 @@ mod tests {
     }
 
     #[test]
-    fn head_is_a_different_shape() {
-        let mut commit = node("h", &[]);
-        commit.refs = vec!["HEAD -> main".into()];
-        let rows = layout_graph(vec![commit]);
-        let first = commit_lines(&rows[0], &look(1, 30)).remove(0);
+    fn node_shapes_follow_roles() {
+        assert_eq!(node_glyph(Roles::HEAD | Roles::LOCAL_TIP, false), HEAD_NODE);
+        assert_eq!(node_glyph(Roles::MERGE, false), MERGE_NODE);
+        assert_eq!(node_glyph(Roles::TAG, false), NODE);
+        assert_eq!(node_glyph(Roles::default(), false), PLAIN_NODE);
+        assert_eq!(node_glyph(Roles::default(), true), FOLD_NODE);
+        for glyph in [NODE, HEAD_NODE, MERGE_NODE, PLAIN_NODE, FOLD_NODE] {
+            assert_eq!(glyph.width(), Some(1), "{glyph}");
+        }
+        let rows = layout_graph(vec![with_refs(
+            node("h", &[]),
+            &["HEAD -> refs/heads/main"],
+        )]);
+        let mut l = look(1, 30);
+        l.role = Roles::HEAD;
+        let first = commit_lines(&rows[0], &l, &[]).remove(0);
         assert!(text(&first).contains(HEAD_NODE), "{:?}", text(&first));
     }
 
@@ -1620,52 +2201,124 @@ mod tests {
         let rows = layout_graph(vec![node("b", &["outside"])]);
         let mut l = look(1, 30);
         l.boundary = true;
-        let second = commit_lines(&rows[0], &l).remove(1);
+        let second = commit_lines(&rows[0], &l, &[]).remove(1);
         assert!(text(&second).contains(BOUNDARY));
     }
 
+    /// The lanes of a merge, a fork and an octopus, with long CJK refs and
+    /// subjects: at every dock width each row is exactly the width and no
+    /// label cell falls inside the graph's columns.
     #[test]
-    fn both_rows_fill_exactly_the_width_at_every_dock_width() {
-        let mut commit = node("x", &[]);
-        commit.refs = vec![
-            "HEAD -> feature/very-long-branch-name".into(),
-            "origin/main".into(),
-            "tag: v1.0".into(),
-        ];
-        commit.subject = "修正 sidebar 的寬度計算問題 🚀 and more words".into();
-        commit.author = "林小明".into();
-        let rows = layout_graph(vec![commit]);
-        for width in [19, 23, 31, 39, 59, 79] {
-            for lanes in [1, 3] {
-                for line in commit_lines(&rows[0], &look(lanes, width)) {
-                    assert_eq!(text(&line).width(), width, "{width}: {:?}", text(&line));
+    fn rows_fill_the_width_and_labels_never_touch_the_graph() {
+        let mut head = with_refs(
+            node("o", &["a", "b", "c"]),
+            &[
+                "HEAD -> refs/heads/功能/非常長的分支名稱-very-long",
+                "refs/remotes/origin/main",
+                "tag: refs/tags/v1.0🚀",
+            ],
+        );
+        head.subject = "修正 sidebar 的寬度計算問題 🚀 e\u{301} and more words".into();
+        let rows = layout_graph(vec![
+            head,
+            node("c", &["r"]),
+            node("b", &["r"]),
+            node("a", &["r"]),
+            node("r", &[]),
+        ]);
+        let semantics = Semantics::analyze(&rows);
+        for width in 7..=80 {
+            let (lanes, room) = fit_lanes(width, semantics.lanes);
+            for (i, row) in rows.iter().enumerate() {
+                let state = RowState {
+                    selected: i == 0,
+                    near: (i == 1).then_some(1),
+                    ..RowState::default()
+                };
+                let labels = if room < MIN_LABELS {
+                    Vec::new()
+                } else {
+                    graphlabels::layout(
+                        graphlabels::candidates(row, semantics.roles[i], state, &HashMap::new()),
+                        room,
+                    )
+                };
+                let mut l = look(lanes, width);
+                l.role = semantics.roles[i];
+                l.selected = i == 0;
+                for line in commit_lines(row, &l, &labels) {
+                    let t = text(&line);
+                    assert_eq!(t.width(), width, "{width}: {t:?}");
+                    // Between the graph and the label column: blank.
+                    let gap: String = t
+                        .chars()
+                        .skip(GRAPH_LEFT + lanes * 2 - 1)
+                        .take(LABEL_GAP)
+                        .collect();
+                    assert!(gap.trim().is_empty() || labels.is_empty(), "{width}: {t:?}");
                 }
             }
         }
     }
 
     #[test]
-    fn the_panel_below_wraps_the_subject_and_never_overflows() {
-        let mut commit = node("w", &[]);
-        commit.subject = "Fix slow timeout handling on flaky networks".into();
-        commit.refs = vec!["HEAD -> main".into(), "origin/main".into()];
-        let rows = layout_graph(vec![commit]);
-        let lines = preview_lines(&rows[0], 18, 0);
-        assert_eq!(text(&lines[0]), "○  main   origin… ");
-        let words: Vec<String> = lines[1..lines.len() - 1].iter().map(text).collect();
-        assert_eq!(
-            words.join(" "),
-            "Fix slow timeout handling on flaky networks"
+    fn the_graph_sits_left_and_labels_follow_it() {
+        let rows = layout_graph(vec![with_refs(node("a", &[]), &["refs/heads/main"])]);
+        let labels = graphlabels::layout(
+            graphlabels::candidates(
+                &rows[0],
+                Roles::LOCAL_TIP,
+                RowState::default(),
+                &HashMap::new(),
+            ),
+            20,
         );
-        assert!(lines.iter().all(|l| text(l).width() <= 18), "{lines:?}");
-        assert!(text(lines.last().unwrap()).starts_with("w000000"));
-        // Very long subjects stop at three rows and say so.
-        let mut long = node("l", &[]);
-        long.subject = "word ".repeat(40);
-        let rows = layout_graph(vec![long]);
-        let lines = preview_lines(&rows[0], 18, 0);
-        assert_eq!(lines.len(), MAX_SUBJECT_LINES + 1);
-        assert!(text(&lines[MAX_SUBJECT_LINES - 1]).contains('…'));
+        let first = text(&commit_lines(&rows[0], &look(1, 31), &labels).remove(0));
+        assert_eq!(first.find('●'), Some(GRAPH_LEFT), "{first:?}");
+        assert_eq!(first.trim_end(), " ●  main");
+    }
+
+    #[test]
+    fn lanes_leave_label_room_and_narrow_docks_draw_the_graph_alone() {
+        // Wide: every lane, labels after.
+        assert_eq!(fit_lanes(40, 3), (3, 40 - label_x(3)));
+        // Too many lanes: cut so the labels keep their room.
+        let (lanes, room) = fit_lanes(30, 20);
+        assert!(room >= MIN_LABEL_ROOM, "{lanes} {room}");
+        assert!(lanes >= 3);
+        // Very narrow: the graph alone.
+        let (lanes, room) = fit_lanes(9, 4);
+        assert!(lanes == 4 && room < MIN_LABELS, "{lanes} {room}");
+        assert_eq!(fit_lanes(9, 1).0, 1);
+    }
+
+    #[test]
+    fn the_inspector_keeps_its_height_whatever_the_commit() {
+        let mut short = node("s", &[]);
+        short.subject = "x".into();
+        let mut long = with_refs(
+            node("l", &[]),
+            &["HEAD -> refs/heads/main", "refs/remotes/origin/main"],
+        );
+        long.subject = "Fix slow timeout handling on flaky networks and much more ".repeat(4);
+        let rows = layout_graph(vec![short, long]);
+        for rows_wanted in [2, 5] {
+            for row in &rows {
+                for stat in [StatLine::Unknown, StatLine::Loading] {
+                    let lines = inspector_lines(row, rows_wanted, 18, 0, stat);
+                    assert_eq!(lines.len(), rows_wanted);
+                    assert!(lines.iter().all(|l| text(l).width() <= 18), "{lines:?}");
+                }
+            }
+        }
+        let stat = StatLine::Known(ShortStat {
+            files: 3,
+            insertions: 42,
+            deletions: 18,
+        });
+        let lines = inspector_lines(&rows[1], 5, 40, 0, stat);
+        assert_eq!(text(&lines[4]), "+42 −18 · 3 files changed");
+        assert!(text(&lines[3]).starts_with("l000000"));
     }
 
     #[test]
@@ -1701,32 +2354,7 @@ mod tests {
         assert_eq!(lane_color(12), lane_color(0));
     }
 
-    #[test]
-    fn the_graph_is_centered_and_holds_only_lanes() {
-        let rows = layout_graph(vec![node("a", &[])]);
-        let first = text(&commit_lines(&rows[0], &look(1, 31)).remove(0));
-        assert_eq!(first.find('●'), Some(15));
-        assert_eq!(first.trim(), "●");
-        let rows = layout_graph(vec![
-            node("m", &["a", "b"]),
-            node("b", &["a"]),
-            node("a", &[]),
-        ]);
-        let first = text(&commit_lines(&rows[0], &look(2, 31)).remove(0));
-        assert_eq!(first.find('●'), Some(14), "{first:?}");
-    }
-
-    #[test]
-    fn lanes_may_use_the_whole_width() {
-        assert_eq!(lane_cap(19), 10);
-        assert_eq!(lane_cap(31), 16);
-        assert_eq!(lane_cap(200), 40);
-    }
-
     fn loaded_view(commits: usize) -> GraphView {
-        let mut view = GraphView::empty(PathBuf::from("/nonexistent"));
-        view.loaded_once = true;
-        view.root = Some(PathBuf::from("/nonexistent"));
         let mut nodes: Vec<CommitNode> = (0..commits)
             .map(|i| node(&format!("c{i:03}"), &[&format!("c{:03}", i + 1)]))
             .collect();
@@ -1735,16 +2363,92 @@ mod tests {
         }
         nodes[3].subject = "needle one".into();
         nodes[9].subject = "needle two".into();
+        view_of(nodes)
+    }
+
+    fn view_of(nodes: Vec<CommitNode>) -> GraphView {
+        let mut view = GraphView::empty(PathBuf::from("/nonexistent"));
+        view.loaded_once = true;
+        view.root = Some(PathBuf::from("/nonexistent"));
         view.set_rows(layout_graph(nodes));
         view
     }
 
-    fn render(view: &mut GraphView) {
-        let backend = ratatui::backend::TestBackend::new(32, 24);
+    /// A history with a feature branch merged into main, a fork, a tag
+    /// and plain runs in between:
+    ///
+    /// ```text
+    /// h   HEAD main origin/main   merge of m3 and s4
+    /// s4  feature/session
+    /// s3 s2 s1                    plain
+    /// m3 m2 m1                    plain
+    /// f                           fork
+    /// t3 t2                       plain
+    /// t1  tag v0.8.2
+    /// x3 x2 x1                    plain
+    /// x0                          root
+    /// ```
+    fn branchy() -> Vec<CommitNode> {
+        let mut h = with_refs(
+            node("h", &["m3", "s4"]),
+            &["HEAD -> refs/heads/main", "refs/remotes/origin/main"],
+        );
+        h.subject = "Merge branch 'feature/session'".into();
+        let mut s4 = with_refs(node("s4", &["s3"]), &["refs/heads/feature/session"]);
+        s4.subject = "fix: restore connection".into();
+        let mut t1 = with_refs(node("t1", &["x3"]), &["tag: refs/tags/v0.8.2"]);
+        t1.subject = "release 0.8.2".into();
+        let mut nodes = vec![
+            h,
+            s4,
+            node("s3", &["s2"]),
+            node("s2", &["s1"]),
+            node("s1", &["f"]),
+            node("m3", &["m2"]),
+            node("m2", &["m1"]),
+            node("m1", &["f"]),
+            node("f", &["t3"]),
+            node("t3", &["t2"]),
+            node("t2", &["t1"]),
+            t1,
+            node("x3", &["x2"]),
+            node("x2", &["x1"]),
+            node("x1", &["x0"]),
+            node("x0", &[]),
+        ];
+        nodes[2].subject = "feat: add file watcher".into();
+        nodes[3].subject = "refactor: session manager".into();
+        nodes[5].subject = "修正 重新連線 🚀".into();
+        nodes
+    }
+
+    fn render_at(view: &mut GraphView, w: u16, h: u16) -> Vec<String> {
+        let backend = ratatui::backend::TestBackend::new(w, h);
         let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
         terminal
             .draw(|frame| view.draw(frame, frame.area()))
             .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                let mut line = String::new();
+                let mut skip = 0;
+                for x in 0..w {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let symbol = buffer[(x, y)].symbol();
+                    skip = symbol.width().saturating_sub(1);
+                    line.push_str(symbol);
+                }
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn render(view: &mut GraphView) {
+        render_at(view, 32, 24);
     }
 
     fn wheel(kind: MouseEventKind, row: u16) -> MouseEvent {
@@ -1758,6 +2462,10 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn hash(view: &GraphView) -> String {
+        view.rows[view.selected].commit.hash[..2].to_string()
     }
 
     #[test]
@@ -1821,6 +2529,367 @@ mod tests {
     fn wrapping_respects_display_width() {
         for line in wrap("一二三四五六七八九十 alpha beta", 7) {
             assert!(line.width() <= 7, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_view_labels_structure_not_every_subject() {
+        let mut view = view_of(branchy());
+        view.select(8); // f, the fork
+        let screen = render_at(&mut view, 40, 40).join("\n");
+        assert!(screen.contains("HEAD main"), "{screen}");
+        assert!(screen.contains("feature/session"), "{screen}");
+        assert!(screen.contains("◇ v0.8.2"), "{screen}");
+        // The cursor's subject and its neighbors; far plain commits are bare.
+        assert!(screen.contains("subject f"), "{screen}");
+        assert!(screen.contains("⎇"), "{screen}");
+        assert!(screen.contains("subject m1"), "{screen}");
+        assert!(!screen.contains("subject x2"), "{screen}");
+        assert!(!screen.contains("feat: add file watcher"), "{screen}");
+    }
+
+    #[test]
+    fn moving_the_cursor_never_shifts_the_graph() {
+        let mut view = view_of(branchy());
+        let graph_columns = |screen: &[String]| -> Vec<String> {
+            screen
+                .iter()
+                .map(|l| {
+                    l.chars()
+                        .take(GRAPH_LEFT + 2 * view_lanes() - 1)
+                        .map(|c| {
+                            if is_node(c) || "◆•◉⋮".contains(c) {
+                                '●'
+                            } else {
+                                c
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        fn view_lanes() -> usize {
+            2
+        }
+        let before = render_at(&mut view, 40, 40);
+        let list = usize::from(view.list.y)..usize::from(view.list.bottom());
+        for _ in 0..6 {
+            view.on_key(key(KeyCode::Down));
+            let after = render_at(&mut view, 40, 40);
+            assert_eq!(
+                graph_columns(&before[list.clone()]),
+                graph_columns(&after[list.clone()])
+            );
+            assert_eq!(
+                usize::from(view.list.bottom()),
+                list.end,
+                "the inspector kept its height"
+            );
+        }
+    }
+
+    #[test]
+    fn view_modes_keep_the_selection_and_overview_folds_plain_runs() {
+        let mut view = view_of(branchy());
+        view.select(6); // m2, plain
+        let held = hash(&view);
+        view.on_key(key(KeyCode::Char('v')));
+        assert_eq!(view.mode, ViewMode::Detailed);
+        assert_eq!(hash(&view), held);
+        let detailed = render_at(&mut view, 40, 40).join("\n");
+        assert!(detailed.contains("feat: add file watcher"), "{detailed}");
+        view.on_key(key(KeyCode::Char('v')));
+        assert_eq!(view.mode, ViewMode::Overview);
+        // The selected plain commit stays visible, splitting its run.
+        assert_eq!(hash(&view), held);
+        assert!(!view.on_fold);
+        let overview = render_at(&mut view, 40, 40).join("\n");
+        assert!(overview.contains("3 commits"), "{overview}");
+        assert!(overview.contains("2 commits"), "{overview}");
+        view.on_key(key(KeyCode::Char('v')));
+        assert_eq!(view.mode, ViewMode::Semantic);
+        assert_eq!(hash(&view), held);
+        assert_eq!(view.entries.len(), view.rows.len());
+    }
+
+    #[test]
+    fn z_opens_and_closes_a_fold_and_unfolding_restores_the_order() {
+        let mut view = view_of(branchy());
+        view.set_mode(ViewMode::Overview);
+        let folded = view.entries.len();
+        assert!(folded < view.rows.len());
+        // s3 s2 s1 fold right below the branch tip.
+        view.select(0);
+        view.on_key(key(KeyCode::Down));
+        view.on_key(key(KeyCode::Down));
+        assert!(view.on_fold, "{:?}", view.entries);
+        view.on_key(key(KeyCode::Char('z')));
+        assert!(!view.on_fold);
+        assert_eq!(hash(&view), "s3");
+        assert_eq!(view.entries.len(), folded + 2);
+        view.on_key(key(KeyCode::Char('z')));
+        assert!(view.on_fold);
+        assert_eq!(view.entries.len(), folded);
+        // Every fold opened: the full history, in order.
+        for chain in 0..view.semantics.chains.len() {
+            let start = view.semantics.chains[chain][0];
+            view.opened.insert(view.rows[start].commit.hash.clone());
+        }
+        view.rebuild_entries();
+        let order: Vec<usize> = view.entries.iter().map(Entry::row).collect();
+        assert_eq!(order, (0..view.rows.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_search_match_inside_a_fold_shows_through_it() {
+        let mut view = view_of(branchy());
+        view.set_mode(ViewMode::Overview);
+        view.on_key(key(KeyCode::Char('/')));
+        for c in "watcher".chars() {
+            view.on_key(key(KeyCode::Char(c)));
+        }
+        view.on_key(key(KeyCode::Enter));
+        assert_eq!(hash(&view), "s3");
+        assert!(!view.on_fold);
+        let screen = render_at(&mut view, 40, 40).join("\n");
+        assert!(screen.contains("feat: add file watcher"), "{screen}");
+        assert!(screen.contains("2 commits"), "{screen}");
+    }
+
+    #[test]
+    fn structural_keys_and_h_jump_between_nodes_that_matter() {
+        let mut view = view_of(branchy());
+        view.on_key(key(KeyCode::Char('G')));
+        assert_eq!(hash(&view), "x0");
+        view.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(hash(&view), "t1");
+        view.on_key(key(KeyCode::Char('{')));
+        assert_eq!(hash(&view), "f0");
+        view.on_key(key(KeyCode::Char('}')));
+        assert_eq!(hash(&view), "t1");
+        view.on_key(key(KeyCode::Char('H')));
+        assert_eq!(hash(&view), "h0");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_selection_by_hash_or_stays_in_place() {
+        let mut view = view_of(branchy());
+        view.select(8);
+        let mut nodes = branchy();
+        nodes.insert(0, node("n", &["h"]));
+        view.set_rows(layout_graph(nodes));
+        assert_eq!(hash(&view), "f0");
+        assert_eq!(view.selected, 9);
+        // f disappears: the cursor stays at its place.
+        let nodes: Vec<CommitNode> = branchy()
+            .into_iter()
+            .filter(|n| !n.hash.starts_with('f'))
+            .collect();
+        view.set_rows(layout_graph(nodes));
+        assert_eq!(view.selected, 9);
+        // An empty repository.
+        view.set_rows(Vec::new());
+        let screen = render_at(&mut view, 40, 20).join("\n");
+        assert!(screen.contains("no commits yet"), "{screen}");
+    }
+
+    #[test]
+    fn a_very_narrow_dock_draws_the_graph_with_a_visible_selection() {
+        let mut view = view_of(branchy());
+        view.select(1);
+        for width in [8u16, 10, 12, 16] {
+            let screen = render_at(&mut view, width, 24);
+            assert!(
+                screen.iter().all(|l| l.width() <= usize::from(width)),
+                "{screen:?}"
+            );
+        }
+        let backend = ratatui::backend::TestBackend::new(10, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| view.draw(f, f.area())).expect("draw");
+        let buffer = terminal.backend().buffer();
+        let list = view.list;
+        let bg = |y: u16| buffer[(4u16, y)].bg;
+        let selected_y = view
+            .drawn
+            .iter()
+            .find(|d| d.2 == view.selected_entry())
+            .expect("drawn")
+            .0;
+        let other_y = view
+            .drawn
+            .iter()
+            .find(|d| d.2 != view.selected_entry())
+            .expect("drawn")
+            .0;
+        assert!(selected_y >= list.y);
+        assert_ne!(
+            bg(selected_y),
+            bg(other_y),
+            "the selected row is lit even without labels"
+        );
+    }
+
+    #[test]
+    fn the_label_column_holds_while_the_cursor_moves_within_a_page() {
+        let mut view = view_of(branchy());
+        let label_column = |screen: &[String]| screen[1].find("HEAD");
+        let first = render_at(&mut view, 40, 40);
+        for _ in 0..5 {
+            view.on_key(key(KeyCode::Down));
+            assert_eq!(
+                label_column(&render_at(&mut view, 40, 40)),
+                label_column(&first)
+            );
+        }
+    }
+
+    #[test]
+    fn overview_loads_more_history_only_when_the_cursor_reaches_its_end() {
+        let mut view = view_of(branchy());
+        view.limit = view.rows.len();
+        view.set_mode(ViewMode::Overview);
+        render_at(&mut view, 40, 40);
+        assert!(view.entries.len() * 2 < 38, "everything fits on one page");
+        assert!(
+            !view.wants_more(),
+            "a short overview does not page by itself"
+        );
+        view.on_key(key(KeyCode::Char('G')));
+        assert!(view.wants_more());
+    }
+
+    #[test]
+    fn clearing_a_search_folds_its_matches_but_keeps_the_cursor() {
+        let mut view = view_of(branchy());
+        view.set_mode(ViewMode::Overview);
+        let folded = view.entries.len();
+        view.on_key(key(KeyCode::Char('/')));
+        for c in "subject".chars() {
+            view.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(view.entries.len() > folded);
+        let held = hash(&view);
+        view.on_key(key(KeyCode::Esc));
+        assert_eq!(hash(&view), held);
+        assert!(!view.on_fold);
+        assert!(
+            view.entries.len() < view.rows.len(),
+            "the other matches fold again"
+        );
+    }
+
+    #[test]
+    fn landing_on_a_fold_closes_the_commit_details() {
+        let mut view = view_of(branchy());
+        view.set_mode(ViewMode::Overview);
+        view.select(1);
+        view.on_key(key(KeyCode::Enter));
+        assert!(view.expanded.is_some());
+        view.on_key(key(KeyCode::Down));
+        assert!(view.on_fold);
+        assert!(view.expanded.is_none());
+    }
+
+    /// Terminal snapshots of the three modes (run with `--nocapture`).
+    #[test]
+    fn snapshots_of_the_three_modes() {
+        let mut view = view_of(branchy());
+        view.divergence.insert(
+            "main".into(),
+            Divergence {
+                ahead: 2,
+                behind: 0,
+            },
+        );
+        view.select(3);
+        for mode in [ViewMode::Overview, ViewMode::Semantic, ViewMode::Detailed] {
+            view.set_mode(mode);
+            let screen = render_at(&mut view, 36, 40);
+            println!("── {} ──\n{}\n", mode.name(), screen.join("\n"));
+            assert!(screen.iter().all(|l| l.width() <= 36));
+            assert!(screen[0].contains(mode.name()), "{}", screen[0]);
+        }
+    }
+
+    /// The three modes over a real repository: `GRAPH_REPO=<path> cargo test
+    /// real_repository -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_repository_snapshots() {
+        let Some(dir) = std::env::var_os("GRAPH_REPO") else {
+            return;
+        };
+        let root = gitgraph::repo_root(Path::new(&dir)).expect("repo");
+        let mut view = GraphView::empty(root.clone());
+        view.loaded_once = true;
+        view.root = Some(root.clone());
+        view.divergence = gitgraph::divergence(&root);
+        view.set_rows(gitgraph::load(&root, &BranchFilter::All, PAGE_COMMITS).expect("log"));
+        view.select(4);
+        for mode in [ViewMode::Overview, ViewMode::Semantic, ViewMode::Detailed] {
+            view.set_mode(mode);
+            println!(
+                "── {} ──\n{}\n",
+                mode.name(),
+                render_at(&mut view, 40, 34).join("\n")
+            );
+        }
+    }
+
+    /// Draw-plus-step cost over a large branching history (`--ignored
+    /// --nocapture`); the same harness runs on the old graph for comparison.
+    #[test]
+    #[ignore]
+    fn perf_draw_and_step() {
+        for n in [500usize, 2000] {
+            let nodes: Vec<CommitNode> = (0..n)
+                .map(|i| {
+                    let mut parents = vec![format!("p{:05}", i + 1)];
+                    if i % 12 == 0 && i + 3 < n {
+                        parents.push(format!("p{:05}", i + 3));
+                    }
+                    if i + 1 >= n {
+                        parents.clear();
+                    }
+                    let refs = match i {
+                        0 => vec!["HEAD -> refs/heads/main".to_string()],
+                        i if i % 50 == 0 => vec![format!("tag: refs/tags/v{i}")],
+                        i if i % 40 == 0 => vec![format!("refs/heads/b{i}")],
+                        _ => Vec::new(),
+                    };
+                    CommitNode {
+                        hash: format!("p{i:05}"),
+                        parents,
+                        refs,
+                        subject: format!("commit number {i} with some words"),
+                        author: "A".into(),
+                        timestamp: 0,
+                    }
+                })
+                .collect();
+            let loaded = Instant::now();
+            let mut view = view_of(nodes);
+            println!("rows={n} load+analyze={:?}", loaded.elapsed());
+            for mode in [ViewMode::Semantic, ViewMode::Overview, ViewMode::Detailed] {
+                let switched = Instant::now();
+                view.set_mode(mode);
+                let switch = switched.elapsed();
+                view.select(0);
+                let backend = ratatui::backend::TestBackend::new(40, 50);
+                let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+                let steps = 400;
+                let start = Instant::now();
+                for _ in 0..steps {
+                    view.on_key(key(KeyCode::Down));
+                    terminal.draw(|f| view.draw(f, f.area())).expect("draw");
+                }
+                let per = start.elapsed() / steps;
+                println!(
+                    "rows={n} {} switch={switch:?} step+draw={per:?}",
+                    mode.name()
+                );
+            }
         }
     }
 }

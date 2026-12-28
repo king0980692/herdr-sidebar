@@ -20,6 +20,8 @@ pub mod fontsetup;
 pub mod git;
 pub mod gitdeco;
 pub mod gitgraph;
+pub mod graphlabels;
+pub mod graphsemantic;
 pub mod host;
 pub mod icons;
 pub mod ipc;

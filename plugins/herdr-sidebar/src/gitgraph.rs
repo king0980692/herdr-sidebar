@@ -6,6 +6,7 @@
 //! changed to emit one cell per lane so the graph spends as few columns as
 //! possible and leaves the rest of a 24–80 column dock to the subjects.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -111,25 +112,93 @@ impl BranchFilter {
 /// How a ref decoration reads in a pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefKind {
+    /// The checked-out branch (`HEAD -> main`), or a detached `HEAD`.
     Head,
     Local,
     Remote,
     Tag,
+    /// Anything else under `refs/`: the stash, notes, …
+    Other,
 }
 
-/// `HEAD -> main` → (Head, "main"), `tag: v1` → (Tag, "v1"), …
+/// Classify a `git log --decorate=full` decoration and give its display
+/// name: `HEAD -> refs/heads/main` → (Head, "main"), `refs/heads/feat/x` →
+/// (Local, "feat/x"), `tag: refs/tags/v1` → (Tag, "v1"), a bare `HEAD`
+/// (detached) → (Head, "HEAD"). The full names decide, so a local branch
+/// with a slash is still local. Short names (`--decorate=short`) are read
+/// as well as they can be.
 pub fn classify_ref(raw: &str) -> (RefKind, &str) {
     if let Some(branch) = raw.strip_prefix("HEAD -> ") {
+        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         (RefKind::Head, branch)
     } else if raw == "HEAD" {
         (RefKind::Head, raw)
     } else if let Some(tag) = raw.strip_prefix("tag: ") {
+        (RefKind::Tag, tag.strip_prefix("refs/tags/").unwrap_or(tag))
+    } else if let Some(local) = raw.strip_prefix("refs/heads/") {
+        (RefKind::Local, local)
+    } else if let Some(remote) = raw.strip_prefix("refs/remotes/") {
+        (RefKind::Remote, remote)
+    } else if let Some(tag) = raw.strip_prefix("refs/tags/") {
         (RefKind::Tag, tag)
-    } else if raw.contains('/') && !raw.starts_with("refs/heads/") {
+    } else if let Some(other) = raw.strip_prefix("refs/") {
+        (RefKind::Other, other)
+    } else if raw.contains('/') {
         (RefKind::Remote, raw)
     } else {
         (RefKind::Local, raw)
     }
+}
+
+/// A local branch's distance from its upstream, as `git` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Divergence {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// `[ahead 2, behind 1]` (or `ahead 2, behind 1`) → Divergence; `gone` and
+/// an empty track (in sync, or no upstream) → None.
+fn parse_track(track: &str) -> Option<Divergence> {
+    let mut out = Divergence::default();
+    let mut seen = false;
+    for part in track.trim().trim_matches(['[', ']']).split(',') {
+        let mut words = part.split_whitespace();
+        match (words.next(), words.next().and_then(|n| n.parse().ok())) {
+            (Some("ahead"), Some(n)) => {
+                out.ahead = n;
+                seen = true;
+            }
+            (Some("behind"), Some(n)) => {
+                out.behind = n;
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(out)
+}
+
+/// Each local branch that has diverged from its upstream, by short name.
+/// One `for-each-ref`, run with the history load, never per keypress.
+pub fn divergence(root: &Path) -> HashMap<String, Divergence> {
+    run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%00%(upstream:track)",
+            "refs/heads",
+        ],
+    )
+    .map(|out| {
+        out.lines()
+            .filter_map(|line| {
+                let (name, track) = line.split_once('\0')?;
+                Some((sanitize(name), parse_track(track)?))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Parse `git log` records: six NUL-terminated fields each.
@@ -390,7 +459,11 @@ fn git(dir: &Path, args: &[&str]) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // The upstream track and --shortstat are parsed by their English
+        // words: a localized git would silently lose them.
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -436,7 +509,7 @@ pub fn load(root: &Path, filter: &BranchFilter, limit: usize) -> Result<Vec<Grap
         "--date-order",
         "-n",
         &limit,
-        "--decorate=short",
+        "--decorate=full",
         "--pretty=format:%H%x00%P%x00%d%x00%s%x00%an%x00%at%x00",
     ];
     match filter {
@@ -533,6 +606,53 @@ pub fn detail(root: &Path, hash: &str) -> Result<CommitDetail, String> {
     Ok(detail)
 }
 
+/// A commit's size: `git show --shortstat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShortStat {
+    pub files: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+}
+
+/// ` 3 files changed, 42 insertions(+), 18 deletions(-)` → ShortStat.
+pub fn parse_shortstat(raw: &str) -> ShortStat {
+    let mut stat = ShortStat::default();
+    for part in raw.trim().split(',') {
+        let mut words = part.split_whitespace();
+        let (Some(n), Some(word)) = (words.next().and_then(|n| n.parse().ok()), words.next())
+        else {
+            continue;
+        };
+        if word.starts_with("file") {
+            stat.files = n;
+        } else if word.starts_with("insertion") {
+            stat.insertions = n;
+        } else if word.starts_with("deletion") {
+            stat.deletions = n;
+        }
+    }
+    stat
+}
+
+/// The size of one commit, for the inspector. Loaded lazily, off the UI
+/// thread, once the cursor rests; merges count against their first parent.
+pub fn shortstat(root: &Path, hash: &str) -> Result<ShortStat, String> {
+    run(
+        root,
+        &[
+            "show",
+            "--format=",
+            "--shortstat",
+            "--no-ext-diff",
+            "--first-parent",
+            "-m",
+            hash,
+            "--",
+        ],
+    )
+    .map(|raw| parse_shortstat(&raw))
+}
+
 /// "3h", "2d", "5w", … since `timestamp`.
 pub fn relative_age(timestamp: i64, now: i64) -> String {
     let secs = (now - timestamp).max(0);
@@ -548,14 +668,16 @@ pub fn relative_age(timestamp: i64, now: i64) -> String {
     format!("{n}{unit}")
 }
 
-/// Whether `row` matches every word of `query` (subject, author, hash, refs).
+/// Whether `row` matches every word of `query` (subject, author, hash, and
+/// ref names as shown, not `refs/heads/…`, so `heads` matches nothing).
 pub fn matches_query(row: &GraphRow, query: &str) -> bool {
+    let refs: Vec<&str> = row.commit.refs.iter().map(|r| classify_ref(r).1).collect();
     let hay = format!(
         "{} {} {} {}",
         row.commit.subject,
         row.commit.author,
         row.commit.hash,
-        row.commit.refs.join(" ")
+        refs.join(" ")
     )
     .to_lowercase();
     query
@@ -727,6 +849,61 @@ mod tests {
     }
 
     #[test]
+    fn full_ref_names_decide_the_kind() {
+        assert_eq!(
+            classify_ref("HEAD -> refs/heads/feature/session"),
+            (RefKind::Head, "feature/session")
+        );
+        assert_eq!(
+            classify_ref("refs/heads/feature/session"),
+            (RefKind::Local, "feature/session")
+        );
+        assert_eq!(
+            classify_ref("refs/remotes/origin/main"),
+            (RefKind::Remote, "origin/main")
+        );
+        assert_eq!(classify_ref("tag: refs/tags/v1.2"), (RefKind::Tag, "v1.2"));
+        assert_eq!(classify_ref("HEAD"), (RefKind::Head, "HEAD"));
+        assert_eq!(classify_ref("refs/stash"), (RefKind::Other, "stash"));
+    }
+
+    #[test]
+    fn upstream_tracks_and_shortstats_parse() {
+        assert_eq!(
+            parse_track("[ahead 2, behind 1]"),
+            Some(Divergence {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        assert_eq!(
+            parse_track("[behind 3]"),
+            Some(Divergence {
+                ahead: 0,
+                behind: 3
+            })
+        );
+        assert_eq!(parse_track(""), None);
+        assert_eq!(parse_track("[gone]"), None);
+        assert_eq!(
+            parse_shortstat(" 3 files changed, 42 insertions(+), 18 deletions(-)\n"),
+            ShortStat {
+                files: 3,
+                insertions: 42,
+                deletions: 18
+            }
+        );
+        assert_eq!(
+            parse_shortstat(" 1 file changed, 1 deletion(-)"),
+            ShortStat {
+                files: 1,
+                insertions: 0,
+                deletions: 1
+            }
+        );
+    }
+
+    #[test]
     fn refs_are_classified_for_their_pills() {
         assert_eq!(classify_ref("HEAD -> main"), (RefKind::Head, "main"));
         assert_eq!(classify_ref("tag: v1.2"), (RefKind::Tag, "v1.2"));
@@ -751,6 +928,16 @@ mod tests {
         assert!(matches_query(&row, "lane jorge"));
         assert!(matches_query(&row, "ABC12 origin"));
         assert!(!matches_query(&row, "lane nobody"));
+        let mut full = node("def5678", &[]);
+        full.refs = vec!["HEAD -> refs/heads/main".into(), "tag: refs/tags/v2".into()];
+        let row = GraphRow {
+            cells: Vec::new(),
+            below: Vec::new(),
+            commit: full,
+        };
+        assert!(matches_query(&row, "main v2"));
+        assert!(!matches_query(&row, "heads"));
+        assert!(!matches_query(&row, "refs"));
     }
 
     #[test]
@@ -786,6 +973,121 @@ mod tests {
         assert_eq!(relative_age(0, 7_200), "2h");
         assert_eq!(relative_age(0, 3 * 86_400), "3d");
         assert_eq!(relative_age(0, 400 * 86_400), "1y");
+    }
+
+    /// Divergence, sizes, a detached HEAD and a shallow clone, through the
+    /// real `git`, with the user's locale ignored.
+    #[test]
+    fn reads_upstreams_sizes_detached_and_shallow_history() {
+        let base = std::env::temp_dir().join(format!("gitgraph-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("temp dir");
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@e"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("LANG", "zh_TW.UTF-8")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let remote = base.join("remote.git");
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).expect("work");
+        git_in(&base, &["init", "-q", "--bare", "remote.git"]);
+        git_in(&work, &["init", "-q"]);
+        std::fs::write(work.join("a.txt"), "one\ntwo\n").expect("write");
+        git_in(&work, &["add", "a.txt"]);
+        git_in(&work, &["commit", "-q", "-m", "add a"]);
+        git_in(
+            &work,
+            &["remote", "add", "origin", remote.to_str().expect("utf8")],
+        );
+        git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+        // Someone else pushes one commit; we make two of our own.
+        let other = base.join("other");
+        git_in(
+            &base,
+            &["clone", "-q", remote.to_str().expect("utf8"), "other"],
+        );
+        git_in(&other, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git_in(&other, &["push", "-q"]);
+        git_in(&work, &["fetch", "-q"]);
+        std::fs::write(work.join("a.txt"), "one\n2\nthree\n").expect("write");
+        std::fs::write(work.join("b.txt"), "b\n").expect("write");
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-q", "-m", "change a, add b"]);
+        git_in(&work, &["commit", "-q", "--allow-empty", "-m", "ours"]);
+        let root = repo_root(&work).expect("root");
+        assert_eq!(
+            divergence(&root).get("main"),
+            Some(&Divergence {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        let rows = load(&root, &BranchFilter::All, 10).expect("log");
+        let changed = rows
+            .iter()
+            .find(|r| r.commit.subject == "change a, add b")
+            .expect("row");
+        assert_eq!(
+            shortstat(&root, &changed.commit.hash).expect("stat"),
+            ShortStat {
+                files: 2,
+                insertions: 3,
+                deletions: 1
+            }
+        );
+        assert!(rows.iter().any(|r| {
+            r.commit
+                .refs
+                .iter()
+                .any(|x| x == "refs/remotes/origin/main")
+        }));
+        // Detached HEAD: a bare `HEAD` decoration.
+        git_in(&work, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let rows = load(&root, &BranchFilter::All, 10).expect("log");
+        let detached = rows
+            .iter()
+            .find(|r| r.commit.subject == "change a, add b")
+            .expect("row");
+        assert!(
+            detached
+                .commit
+                .refs
+                .iter()
+                .any(|r| classify_ref(r) == (RefKind::Head, "HEAD"))
+        );
+        // A shallow clone: the oldest loaded commit has a parent git does not have.
+        let shallow = base.join("shallow");
+        let url = format!("file://{}", work.display());
+        git_in(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                &url,
+                "shallow",
+            ],
+        );
+        let rows = load(&repo_root(&shallow).expect("root"), &BranchFilter::All, 10).expect("log");
+        assert!(!rows.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -824,11 +1126,21 @@ mod tests {
         sh(&["merge", "-q", "--no-ff", "--no-edit", "side"]);
         let rows = load(&root, &BranchFilter::All, 10).expect("log");
         assert_eq!(rows.len(), 4);
-        assert!(rows[0].commit.refs.iter().any(|r| r == "HEAD -> main"));
+        assert!(
+            rows[0]
+                .commit
+                .refs
+                .iter()
+                .any(|r| r == "HEAD -> refs/heads/main")
+        );
         assert!(rows[0].graph_string().contains('╮'));
         let side = load(&root, &BranchFilter::Branch("side".into()), 10).expect("side");
         assert_eq!(side.len(), 2);
         assert_eq!(branches(&root), vec!["main", "side"]);
+        // No upstream: nothing has diverged.
+        assert!(divergence(&root).is_empty());
+        let size = shortstat(&root, &rows[0].commit.hash).expect("shortstat");
+        assert_eq!(size, ShortStat::default());
         let d = detail(&root, &rows[0].commit.hash).expect("detail");
         assert!(d.message.starts_with("Merge branch"));
         assert_eq!(d.author, "T");

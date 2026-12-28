@@ -104,9 +104,24 @@ graph; Search stays hidden there.
   (`source-control`) and F11 are kept: they are persisted state and host
   contracts. `View::SourceControl` now starts the explorer with the graph open.
 - Lane layout is ported from jorge-huxley/herdr-git-graph (MIT) with one column
-  per lane, capped at 2/5 of the width; the cut shows `…` or keeps the commit dot.
-  Rows are lanes + one ref pill (HEAD > local > remote > tag, at most a third of
-  the rest) + subject; details float over the list, anchored to the row.
+  per lane, drawn two cells apart from the left edge; the cut shows `…` or keeps
+  the commit dot.
+- Inline labels (2026-12): `graphsemantic` gives each commit roles from refs
+  and the DAG only (never commit wording: no `feat:`/`fix:` heuristics) and
+  finds the plain linear chains Overview folds — by parent links, not screen
+  adjacency, since date order interleaves lanes. `graphlabels` fits labels by
+  priority in terminal cells: refs before text, a cut ref keeps 8 columns or
+  gives way to `+N`, a remote mirroring a local branch on the same commit goes
+  first. Load with `--decorate=full`: short names cannot tell a local
+  `feature/x` from a remote. Every line is two rows and the inspector one
+  height, so moving the cursor never shifts the layout; the graph is as wide
+  as the lanes on screen (the loaded history's widest stretch wasted half a
+  dock), so the label column may move on scroll, never within a page.
+- Overview pages more history only when the cursor reaches its last line:
+  folds make hundreds of commits fit on one page, and the usual "end in view"
+  rule would load every page in turn.
+- `git` runs with `LC_ALL=C`: the upstream track (`[ahead 2, behind 1]`) and
+  `--shortstat` are parsed by their English words.
 - `git log` never runs on the event loop: a background thread checks a
   `rev-parse HEAD` + `for-each-ref` signature every 2 s and reloads (≤500
   commits) only when it changed. All git calls are read-only (no optional locks,

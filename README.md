@@ -164,7 +164,17 @@ working panes back manually. Third-party TUIs are not yet verified with takeover
 ### Source Control: Git Graph
 
 A read-only commit graph, laid out for a narrow sidebar (it also fills the files dock).
-Almost every column goes to the graph: colored lanes, one ref pill, and the subject.
+The colored lanes sit at the left edge and the nodes that matter are labelled beside
+them: HEAD, branches (with `↑ahead↓behind` when git reports them) and tags always;
+remotes, merges and forks (`⎇`) when they fit. Plain commits stay quiet: the selected
+commit shows its subject on a lit row, the commits next to it show theirs, fainter.
+Which commit is what comes from refs and the history itself, never commit wording.
+
+- `v` cycles **semantic** (the default), **detailed** (every subject) and **overview**,
+  which folds plain linear stretches into `⋮ N commits`; `z` or Enter opens one again.
+- `Shift+↑↓` (or `{` `}`) jumps between labelled nodes; `H` jumps to HEAD.
+- The panel below the graph keeps one height: refs, subject, hash · author · age, and
+  the commit's size once the cursor rests on it.
 
 - Click a commit (or `Enter`) to float its details over the graph: refs, author, date,
   the full message, and the changed files. Click it again or press Esc to close.
@@ -202,6 +212,10 @@ folder stays put until that pane changes directory again.
 | Explorer / Search | Action | Git Graph | Action |
 |---|---|---|---|
 | `↑↓` / `jk` | move | `↑↓` / `jk`, PgUp/PgDn | move |
+| | | `Shift+↑↓` / `{` `}` | labelled node |
+| | | `H` | HEAD |
+| | | `v` | semantic / detailed / overview |
+| | | `z` | open / close a fold |
 | `←→` / `hl` | fold / unfold | `Enter` / click | commit details |
 | `Enter` | toggle / preview | `d` / right-click | patch in preview |
 | `Ctrl+P` | quick open | `y` | copy hash |

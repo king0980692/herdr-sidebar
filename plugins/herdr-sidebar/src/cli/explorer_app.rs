@@ -1284,7 +1284,7 @@ impl App {
             _ => None,
         };
         if let Some(c) = injected_view.or(match key.code {
-            KeyCode::Char(c @ ('1' | '2' | '3' | '4')) => Some(c),
+            KeyCode::Char(c @ '1'..='4') => Some(c),
             _ => None,
         }) {
             let ctrl = injected_view.is_some()

@@ -12,8 +12,11 @@ One herdr plugin, a VS Code-style sidebar for the terminal, as a **self-containe
   Unified mode shows both views in a single "Sidebar" pane with an activity-bar switcher
   (in-process, instant); the ⚙ settings can split them into separate Explorer /
   Source Control panes (`--view explorer|git` pins a pane's starting view). `--preview`
-  runs the file-preview pane. Every view lives in `src/cli/explorer_app.rs`; Source
-  Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
+  runs the file-preview pane (`src/viewer.rs`; `src/viewer/client.rs` is the side the
+  sidebar uses to open and route preview panes). The app core (state, keys, mouse,
+  tree) lives in `src/cli/explorer_app.rs`, with one child module per concern under
+  `src/cli/explorer_app/`: `render`, `menu`, `search` (quick open + content search),
+  `settings`, `usage`, and `pane_ctl` (the sidebar's own pane). Source Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
   `src/gitgraph.rs`), opened in-process like Usage. Shared pieces (icons, ipc, launch parsing, state, ui helpers, git
   plumbing + `gitdeco` decorations) are lib modules — nothing is copy-mirrored anymore.
   In dock mode, keep the graph open when `session.viewed` changes the Files root.

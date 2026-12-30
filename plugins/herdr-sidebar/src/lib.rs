@@ -30,6 +30,7 @@ pub mod icons;
 pub mod ipc;
 pub mod launch;
 pub mod magpie;
+pub mod mise;
 pub mod rundir;
 pub mod serve;
 pub mod settings;

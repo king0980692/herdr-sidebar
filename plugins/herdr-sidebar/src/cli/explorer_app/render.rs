@@ -20,7 +20,10 @@ impl App {
         };
         let footer_height = if search_active {
             1 + search_notice.len() as u16
-        } else if matches!(self.overlay, Some(Overlay::Usage | Overlay::GitGraph(_))) {
+        } else if matches!(
+            self.overlay,
+            Some(Overlay::Usage | Overlay::Tools | Overlay::GitGraph(_))
+        ) {
             1
         } else {
             self.footer_height(frame.area().width)
@@ -53,6 +56,24 @@ impl App {
                 Layout::horizontal([Constraint::Min(0), Constraint::Length(3)]).areas(footer);
             let text = self.notice.clone().unwrap_or_else(|| hint_text.to_string());
             frame.render_widget(Paragraph::new(text.dim()), hint);
+            frame.render_widget(
+                Paragraph::new("«".bold().fg(palette().header_accent)).alignment(Alignment::Center),
+                button,
+            );
+            self.body = BodyGeom::default();
+            return;
+        }
+        if matches!(self.overlay, Some(Overlay::Tools)) {
+            let area = Rect::new(
+                header.x,
+                header.y,
+                header.width,
+                header.height.saturating_add(body.height),
+            );
+            self.draw_tools(frame, area);
+            let [hint, button] =
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(3)]).areas(footer);
+            frame.render_widget(Paragraph::new(self.tools_hint().dim()), hint);
             frame.render_widget(
                 Paragraph::new("«".bold().fg(palette().header_accent)).alignment(Alignment::Center),
                 button,
@@ -423,9 +444,10 @@ impl App {
                 ("2", "files"),
                 ("3", "git"),
                 ("4", "search"),
+                ("5", "tools"),
             ]);
         }
-        // The dock switches between Usage, Files and the graph. Herdr owns its settings and visibility.
+        // The dock switches between Usage, Files, the graph and Tools. Herdr owns its settings and visibility.
         if herdr_sidebar::host::is_dock() {
             hints.retain(|(key, _)| !matches!(*key, "s" | "b" | "q" | "4" | "ctrl+f"));
         }
@@ -486,10 +508,13 @@ impl App {
         let docked = herdr_sidebar::host::is_dock();
         let (exp_icon, search_icon, git_icon) = activity_icons(self.theme);
         let usage_icon = herdr_sidebar::ui::usage_icon(self.theme);
+        let tools_icon = herdr_sidebar::ui::tools_icon(self.theme);
         let search_active = matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
         let usage_active = matches!(self.overlay, Some(Overlay::Usage));
         let git_active = matches!(self.overlay, Some(Overlay::GitGraph(_)));
-        // Both FA glyphs (folder, code-fork) render two cells wide in the
+        let tools_active = matches!(self.overlay, Some(Overlay::Tools));
+        let explorer_active = !(search_active || usage_active || git_active || tools_active);
+        // FA glyphs (folder, code-fork, wrench) render two cells wide in the
         // non-Mono Nerd Font; reserve the second cell in each chip so the
         // highlights are equal-sized with centered icons.
         let slack = if self.theme == IconTheme::Material {
@@ -497,78 +522,73 @@ impl App {
         } else {
             ""
         };
-        let mut spans = [
-            Span::raw(" "),
-            Span::raw(format!(" {usage_icon}{slack} ")),
-            Span::raw(" "),
-            Span::raw(format!(" {exp_icon}{slack} ")),
-            Span::raw(" "),
-            Span::raw(format!(" {git_icon}{slack} ")),
-            Span::raw(" "),
-            Span::raw(format!(" {search_icon}{slack} ")),
-        ];
-        // Hit zones from the actual span widths (emoji vs nerd-glyph widths differ).
-        // Docked: Usage, Files and the graph; search needs a full pane.
-        let visible_spans = if docked { 6 } else { spans.len() };
-        let mut x = area.x;
-        let mut bounds = [(0, 0); 8];
-        for (span, bounds) in spans[..visible_spans].iter().zip(&mut bounds) {
-            let w = span.width() as u16;
-            *bounds = (x, x + w);
-            x += w;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Button {
+            Usage,
+            Explorer,
+            Git,
+            Search,
+            Tools,
         }
-        self.activity = ActivityZones {
+        // In key order, 1 to 5. Docked: no Search, which needs a full pane.
+        let buttons = [
+            (Button::Usage, usage_icon, usage_active),
+            (Button::Explorer, exp_icon, explorer_active),
+            (Button::Git, git_icon, git_active),
+            (Button::Search, search_icon, search_active),
+            (Button::Tools, tools_icon, tools_active),
+        ];
+        // Hit zones from the actual chip widths (emoji vs nerd-glyph widths differ).
+        let mut zones = ActivityZones {
             row: area.y,
-            explorer: bounds[3],
-            search: bounds[7],
-            source_control: bounds[5],
-            usage: bounds[1],
+            ..ActivityZones::default()
         };
-        let hovered = |bounds| {
-            self.mouse_pos
-                .is_some_and(|(x, y)| hits_activity_button(bounds, area.y, x, y))
-        };
-        let explorer_hovered = hovered(bounds[3]);
-        let search_hovered = hovered(bounds[7]);
-        let git_hovered = hovered(bounds[5]);
-        let usage_hovered = hovered(bounds[1]);
-        let explorer_active = !search_active && !usage_active && !git_active;
-        spans[3].style = activity_button_style(explorer_active, explorer_hovered);
-        spans[7].style = activity_button_style(search_active, search_hovered);
-        spans[5].style = activity_button_style(git_active, git_hovered);
-        spans[1].style = activity_button_style(usage_active, usage_hovered);
-        let (chip_start, chip_end) = if search_active {
-            bounds[7]
-        } else if usage_active {
-            bounds[1]
-        } else if git_active {
-            bounds[5]
-        } else {
-            bounds[3]
-        };
-        draw_activity_caps(
-            frame,
-            (chip_start, chip_end),
-            outer_top,
-            outer_bottom,
-            palette().selection_bg,
-        );
-        for (active, is_hovered, button_bounds) in [
-            (explorer_active, explorer_hovered, bounds[3]),
-            (search_active, search_hovered, bounds[7]),
-            (git_active, git_hovered, bounds[5]),
-            (usage_active, usage_hovered, bounds[1]),
-        ] {
-            if !active && is_hovered {
+        let mut line = Vec::new();
+        let mut x = area.x;
+        for (button, icon, active) in buttons {
+            if docked && button == Button::Search {
+                continue;
+            }
+            let chip = format!(" {icon}{slack} ");
+            x += 1;
+            let bounds = (x, x + Span::raw(chip.as_str()).width() as u16);
+            x = bounds.1;
+            match button {
+                Button::Usage => zones.usage = bounds,
+                Button::Explorer => zones.explorer = bounds,
+                Button::Git => zones.source_control = bounds,
+                Button::Search => zones.search = bounds,
+                Button::Tools => zones.tools = bounds,
+            }
+            let is_hovered = self
+                .mouse_pos
+                .is_some_and(|(mx, my)| hits_activity_button(bounds, area.y, mx, my));
+            // The active chip (or a hovered one) extends half a block into
+            // the rows above and below.
+            if active {
                 draw_activity_caps(
                     frame,
-                    button_bounds,
+                    bounds,
+                    outer_top,
+                    outer_bottom,
+                    palette().selection_bg,
+                );
+            } else if is_hovered {
+                draw_activity_caps(
+                    frame,
+                    bounds,
                     outer_top,
                     outer_bottom,
                     palette().activity_hover_bg,
                 );
             }
+            line.push(Span::raw(" "));
+            line.push(Span::styled(
+                chip,
+                activity_button_style(active, is_hovered),
+            ));
         }
+        self.activity = zones;
         // In dock mode the settings are herdr-native's (its settings page).
         let gear_text = if docked {
             String::new()
@@ -590,7 +610,6 @@ impl App {
             );
         }
 
-        let mut line = spans[..visible_spans].to_vec();
         let pad = usize::from(area.width)
             .saturating_sub(line.iter().map(Span::width).sum::<usize>() + usize::from(gear_w));
         line.push(Span::raw(" ".repeat(pad)));

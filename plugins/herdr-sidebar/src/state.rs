@@ -407,13 +407,14 @@ impl PreviewPlacement {
     }
 }
 
-/// Which of the four views a sidebar shows.
+/// Which of the five views a sidebar shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Activity {
     Explorer,
     Usage,
     SourceControl,
     Search,
+    Tools,
 }
 
 impl State {
@@ -423,6 +424,8 @@ impl State {
             Activity::SourceControl
         } else if self.usage_active {
             Activity::Usage
+        } else if self.tools_active {
+            Activity::Tools
         } else if self.search_active {
             Activity::Search
         } else {
@@ -438,6 +441,7 @@ impl State {
             View::Explorer
         };
         self.usage_active = activity == Activity::Usage;
+        self.tools_active = activity == Activity::Tools;
         self.search_active = activity == Activity::Search;
     }
 }
@@ -452,6 +456,8 @@ pub struct State {
     pub search_active: bool,
     /// Likewise for the Usage view (also in the Explorer process).
     pub usage_active: bool,
+    /// Likewise for the Tools view.
+    pub tools_active: bool,
     /// Every sidebar follows the view the user last picked in any of them
     /// (Explorer / Usage / Search / Source Control), across tabs, workspaces
     /// and herdr sessions.
@@ -560,6 +566,7 @@ impl Default for State {
             active: View::Explorer,
             search_active: false,
             usage_active: false,
+            tools_active: false,
             sync_view: true,
             show_hotkeys: false,
             letter_hotkeys: true,
@@ -729,7 +736,7 @@ fn combine_state(local: &str, settings: Option<&str>) -> State {
         for (key, value) in settings {
             if !matches!(
                 key.as_str(),
-                "active" | "search_active" | "usage_active" | "font_prompt"
+                "active" | "search_active" | "usage_active" | "tools_active" | "font_prompt"
             ) {
                 object.insert(key, value);
             }
@@ -807,11 +814,12 @@ fn state_json(state: State) -> String {
         None => String::new(),
     };
     format!(
-        "{{\"merged\":{},\"active\":\"{}\",\"search_active\":{},\"usage_active\":{},\"sync_view\":{},\"hotkeys\":{},\"letter_hotkeys\":{},\"git_footer\":{},\"font_prompt\":{},\"auto_open\":{},\"strict_toggle\":{},\"focus_on_open\":{},\"follow_cwd\":{},\"git_deco\":{},\"dock_right\":{},\"sidebar_width\":{},\"auto_hide_below\":{},\"colors\":\"{}\",\"syntax_dark\":\"{}\",\"syntax_light\":\"{}\",\"preview_placement\":\"{}\",\"custom_editor_on_click\":{},\"scm_tree_view\":{},\"diff_side_by_side\":{},\"confirm_git_ops\":{},\"close_lonely_tab\":{}{icons}}}",
+        "{{\"merged\":{},\"active\":\"{}\",\"search_active\":{},\"usage_active\":{},\"tools_active\":{},\"sync_view\":{},\"hotkeys\":{},\"letter_hotkeys\":{},\"git_footer\":{},\"font_prompt\":{},\"auto_open\":{},\"strict_toggle\":{},\"focus_on_open\":{},\"follow_cwd\":{},\"git_deco\":{},\"dock_right\":{},\"sidebar_width\":{},\"auto_hide_below\":{},\"colors\":\"{}\",\"syntax_dark\":\"{}\",\"syntax_light\":\"{}\",\"preview_placement\":\"{}\",\"custom_editor_on_click\":{},\"scm_tree_view\":{},\"diff_side_by_side\":{},\"confirm_git_ops\":{},\"close_lonely_tab\":{}{icons}}}",
         state.merged,
         state.active.state_name(),
         state.search_active,
         state.usage_active,
+        state.tools_active,
         state.sync_view,
         state.show_hotkeys,
         state.letter_hotkeys,
@@ -846,7 +854,13 @@ fn write_state(path: &Path, state: State) {
         return;
     };
     let mut local = serde_json::Map::new();
-    for key in ["active", "search_active", "usage_active", "font_prompt"] {
+    for key in [
+        "active",
+        "search_active",
+        "usage_active",
+        "tools_active",
+        "font_prompt",
+    ] {
         if let Some(value) = object.remove(key) {
             local.insert(key.to_owned(), value);
         }
@@ -898,7 +912,7 @@ fn preserve_extension_settings(value: &mut serde_json::Value, existing: Option<&
     for (key, preference) in old {
         if !matches!(
             key.as_str(),
-            "active" | "search_active" | "usage_active" | "font_prompt"
+            "active" | "search_active" | "usage_active" | "tools_active" | "font_prompt"
         ) {
             object.entry(key).or_insert(preference);
         }
@@ -1346,6 +1360,10 @@ pub fn parse_state(json: &str) -> State {
             .get("usage_active")
             .and_then(|v| v.as_bool())
             .unwrap_or(default.usage_active),
+        tools_active: value
+            .get("tools_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default.tools_active),
         sync_view: value
             .get("sync_view")
             .and_then(|v| v.as_bool())
@@ -1577,11 +1595,13 @@ mod tests {
             Activity::Search,
             Activity::SourceControl,
             Activity::Explorer,
+            Activity::Tools,
             Activity::Usage,
         ] {
             state.set_activity(activity);
             assert_eq!(state.activity(), activity);
-            assert!(!(state.usage_active && state.search_active));
+            let flags = [state.usage_active, state.search_active, state.tools_active];
+            assert!(flags.iter().filter(|on| **on).count() <= 1);
         }
         // Source Control wins over a stale Usage flag from an older writer.
         state.usage_active = true;
@@ -1659,6 +1679,7 @@ mod tests {
             active: View::SourceControl,
             search_active: true,
             usage_active: true,
+            tools_active: true,
             sync_view: false,
             show_hotkeys: true,
             letter_hotkeys: false,

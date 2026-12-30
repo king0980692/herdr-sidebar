@@ -41,6 +41,7 @@ mod pane_ctl;
 mod render;
 mod search;
 mod settings;
+mod tools;
 mod usage;
 
 use pane_ctl::PaneCtl;
@@ -145,6 +146,9 @@ enum Overlay {
     /// The Usage view (`1`): subscription limits of the coding agents. Like
     /// Search it replaces the tree rather than floating over it.
     Usage,
+    /// The Tools view (`5`): the shared mise tools on every machine. It
+    /// replaces the tree like Usage does.
+    Tools,
     QuickOpen {
         query: String,
         files: std::sync::Arc<Vec<QuickFile>>,
@@ -311,6 +315,8 @@ pub struct App {
     usage_area: Rect,
     /// Bring the keyboard's card into view on the next draw.
     usage_snap: bool,
+    /// The Tools view's reading, cursor and background work.
+    tools_view: tools::ToolsView,
     /// The header's path: `<repo>/<path inside it>` in a git project, else
     /// the `~`-abbreviated path. Set per root, so a followed `cd` (which
     /// re-roots through `App::new`) updates it.
@@ -401,6 +407,7 @@ struct ActivityZones {
     search: (u16, u16),
     source_control: (u16, u16),
     usage: (u16, u16),
+    tools: (u16, u16),
 }
 
 impl Default for ActivityZones {
@@ -412,6 +419,7 @@ impl Default for ActivityZones {
             search: (0, 0),
             source_control: (0, 0),
             usage: (0, 0),
+            tools: (0, 0),
         }
     }
 }
@@ -495,6 +503,7 @@ impl App {
             usage_headers: Vec::new(),
             usage_area: Rect::default(),
             usage_snap: false,
+            tools_view: tools::ToolsView::default(),
             header_path: header,
             site_servers: HashMap::new(),
             marquee_selected: None,
@@ -553,6 +562,7 @@ impl App {
         self.sync_shared_tree();
         self.collect_quick_index();
         self.collect_usage();
+        self.collect_tools();
         let root = self.tree.root_path();
         if let Some(Overlay::GitGraph(graph)) = &mut self.overlay {
             graph.set_dir(&root);
@@ -591,6 +601,7 @@ impl App {
             None => sidebar::Activity::Explorer,
             Some(Overlay::ContentSearch { .. }) => sidebar::Activity::Search,
             Some(Overlay::Usage) => sidebar::Activity::Usage,
+            Some(Overlay::Tools) => sidebar::Activity::Tools,
             Some(Overlay::GitGraph(_)) => sidebar::Activity::SourceControl,
             // A modal (menu, prompt, settings…) sits over whatever view was
             // showing; it is not a view switch of its own.
@@ -621,13 +632,19 @@ impl App {
         }
         if !matches!(
             self.overlay,
-            None | Some(Overlay::ContentSearch { .. } | Overlay::Usage | Overlay::GitGraph(_))
+            None | Some(
+                Overlay::ContentSearch { .. }
+                    | Overlay::Usage
+                    | Overlay::Tools
+                    | Overlay::GitGraph(_)
+            )
         ) {
             return None;
         }
         match shared_activity {
             sidebar::Activity::Explorer => self.overlay = None,
             sidebar::Activity::Usage => self.open_usage(),
+            sidebar::Activity::Tools => self.open_tools(),
             sidebar::Activity::Search => self.open_content_search(false),
             sidebar::Activity::SourceControl => self.open_git_graph(),
         }
@@ -1249,7 +1266,7 @@ impl App {
             return None;
         }
         // View switching from the keyboard, VS Code's activity-bar order:
-        // 1 Usage, 2 Explorer, 3 Source Control, 4 Search. Ctrl+1/2/3 always switch (an
+        // 1 Usage, 2 Explorer, 3 Source Control, 4 Search, 5 Tools. Ctrl+1/2/3 always switch (an
         // editor's group-focus chord), so they work even mid-word in a focused
         // search field. Bare 1/2/3 ALSO switch while the Search box is NOT
         // focused (its Results list) — the state you land in when switching to
@@ -1264,7 +1281,7 @@ impl App {
             _ => None,
         };
         if let Some(c) = injected_view.or(match key.code {
-            KeyCode::Char(c @ '1'..='4') => Some(c),
+            KeyCode::Char(c @ '1'..='5') => Some(c),
             _ => None,
         }) {
             let ctrl = injected_view.is_some()
@@ -1275,7 +1292,7 @@ impl App {
             let bare_switch = key.modifiers.is_empty()
                 && (self.search_text_unfocused()
                     || graph_idle
-                    || matches!(self.overlay, Some(Overlay::Usage)));
+                    || matches!(self.overlay, Some(Overlay::Usage | Overlay::Tools)));
             if ctrl || bare_switch {
                 if herdr_sidebar::host::is_dock() && c == '4' {
                     return None;
@@ -1293,6 +1310,7 @@ impl App {
                             Some(
                                 Overlay::ContentSearch { .. }
                                     | Overlay::Usage
+                                    | Overlay::Tools
                                     | Overlay::GitGraph(_)
                             )
                         ) || ctrl
@@ -1308,6 +1326,10 @@ impl App {
                     }
                     '1' => {
                         self.open_usage();
+                        None
+                    }
+                    '5' => {
+                        self.open_tools();
                         None
                     }
                     '4' => {
@@ -1434,6 +1456,7 @@ impl App {
             KeyCode::Char('2') => return self.switch_to(View::Explorer),
             KeyCode::Char('3') => self.open_git_graph(),
             KeyCode::Char('4') => self.open_content_search(false),
+            KeyCode::Char('5') => self.open_tools(),
             _ => {}
         }
         None
@@ -1448,7 +1471,12 @@ impl App {
         if self.overlay.is_some()
             && !matches!(
                 self.overlay,
-                Some(Overlay::ContentSearch { .. } | Overlay::Usage | Overlay::GitGraph(_))
+                Some(
+                    Overlay::ContentSearch { .. }
+                        | Overlay::Usage
+                        | Overlay::Tools
+                        | Overlay::GitGraph(_)
+                )
             )
         {
             self.overlay_mouse(mouse);
@@ -1472,6 +1500,10 @@ impl App {
                 }
                 if hits_activity_button(zones.usage, zones.row, mouse.column, mouse.row) {
                     self.open_usage();
+                    return None;
+                }
+                if hits_activity_button(zones.tools, zones.row, mouse.column, mouse.row) {
+                    self.open_tools();
                     return None;
                 }
             }
@@ -1514,6 +1546,16 @@ impl App {
                 return None;
             }
             self.search_mouse(mouse);
+            return None;
+        }
+        if matches!(self.overlay, Some(Overlay::Tools)) {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && hits_collapse_button(mouse.column, mouse.row, self.last_width, self.last_height)
+            {
+                self.hide();
+            } else {
+                self.tools_mouse(mouse);
+            }
             return None;
         }
         if matches!(self.overlay, Some(Overlay::Usage)) {
@@ -1673,6 +1715,10 @@ impl App {
             UsageScroll(isize),
             UsageCard(isize),
             UsageFold(Option<bool>),
+            ToolsMove(isize, isize),
+            ToolsToggle,
+            ToolsApply,
+            ToolsReload,
             SyncConfirmed(SyncTarget),
             Picker(PickerAction),
         }
@@ -2012,6 +2058,21 @@ impl App {
                 KeyCode::Home | KeyCode::Char('g') => Cmd::UsageScroll(-10_000),
                 _ => Cmd::Nothing,
             },
+            Some(Overlay::Tools) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Cmd::Close,
+                KeyCode::Down | KeyCode::Char('j') => Cmd::ToolsMove(1, 0),
+                KeyCode::Up | KeyCode::Char('k') => Cmd::ToolsMove(-1, 0),
+                KeyCode::Left | KeyCode::Char('h') => Cmd::ToolsMove(0, -1),
+                KeyCode::Right | KeyCode::Char('l') => Cmd::ToolsMove(0, 1),
+                KeyCode::PageDown => Cmd::ToolsMove(10, 0),
+                KeyCode::PageUp => Cmd::ToolsMove(-10, 0),
+                KeyCode::Home | KeyCode::Char('g') => Cmd::ToolsMove(-10_000, 0),
+                KeyCode::End | KeyCode::Char('G') => Cmd::ToolsMove(10_000, 0),
+                KeyCode::Enter | KeyCode::Char(' ') => Cmd::ToolsToggle,
+                KeyCode::Char('a') => Cmd::ToolsApply,
+                KeyCode::Char('r') => Cmd::ToolsReload,
+                _ => Cmd::Nothing,
+            },
             Some(Overlay::ConfirmDelete { path, is_dir }) => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     Cmd::DeleteConfirmed(path.clone(), *is_dir)
@@ -2061,6 +2122,10 @@ impl App {
             Cmd::UsageScroll(delta) => {
                 self.usage_scroll = self.usage_scroll.saturating_add_signed(delta);
             }
+            Cmd::ToolsMove(rows, cols) => self.tools_move(rows, cols),
+            Cmd::ToolsToggle => self.tools_toggle(),
+            Cmd::ToolsApply => self.tools_apply(),
+            Cmd::ToolsReload => self.fetch_tools(),
             Cmd::AdjustAutoHide(wider) => self.adjust_auto_hide_below(wider),
             Cmd::DeleteConfirmed(path, is_dir) => {
                 self.overlay = None;

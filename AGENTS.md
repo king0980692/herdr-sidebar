@@ -16,7 +16,8 @@ One herdr plugin, a VS Code-style sidebar for the terminal, as a **self-containe
   sidebar uses to open and route preview panes). The app core (state, keys, mouse,
   tree) lives in `src/cli/explorer_app.rs`, with one child module per concern under
   `src/cli/explorer_app/`: `render`, `menu`, `search` (quick open + content search),
-  `settings`, `usage`, and `pane_ctl` (the sidebar's own pane). Source Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
+  `settings`, `usage`, `tools` (shared mise tools per machine, data in the lib's
+  `src/mise.rs`), and `pane_ctl` (the sidebar's own pane). Source Control is the read-only commit graph (`src/cli/graph_view.rs` over the lib's
   `src/gitgraph.rs`), opened in-process like Usage. Shared pieces (icons, ipc, launch parsing, state, ui helpers, git
   plumbing + `gitdeco` decorations) are lib modules — nothing is copy-mirrored anymore.
   In dock mode, keep the graph open when `session.viewed` changes the Files root.

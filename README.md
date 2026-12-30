@@ -190,6 +190,24 @@ Which commit is what comes from refs and the history itself, never commit wordin
 The previous staging/commit panel is retired; tag `archive/source-control-tab`
 holds its last version. Branch switching and sync stay in the Git footer.
 
+### Tools: mise across machines
+
+`5` (or the wrench in the activity bar) lists the shared mise tool list against every
+machine: `✓` installed, `✗` missing, `–` skipped on that machine, `·` not for that
+system, `…` waiting for the machine's next sync, `?` no report yet.
+
+- `↑↓` / `jk` pick a tool, `←→` / `hl` pick a machine; the panel below shows the
+  version and how old that machine's report is.
+- `Space`, `Enter` or a click on a cell toggles whether that machine skips the tool.
+  The choice is written to `~/.config/mise/machines.toml` and shared at once; each
+  machine applies its own entry on its next scheduled sync.
+- `a` applies this machine's column now. `r` reads the files again.
+
+The view only reads and writes files in `~/.config/mise/`: the shared `config.toml`,
+`machines.toml`, and one `status/<machine>.json` report per machine. Carrying them
+between machines, installing, and reporting are done by `herdr-config-sync` and
+`herdr-stack-sync`; without those the view still shows this machine's files.
+
 ## Settings
 
 <div align="center">
@@ -264,7 +282,7 @@ folder stays put until that pane changes directory again.
 | `t` | open folder in new tab | | |
 | `F8` / `s` | settings | `J`/`K`, `Ctrl+D`/`Ctrl+U` | scroll details |
 | `b` | hide | | |
-| `1` / `2` / `3` / `4` | Usage / Explorer / Git / Search | `1` / `2` / `3` / `4` | change view |
+| `1` / `2` / `3` / `4` / `5` | Usage / Explorer / Git / Search / Tools | `1` … `5` | change view |
 
 Preview: drag to select (releasing copies, following herdr's `copy_on_select`),
 `Ctrl/Cmd+C` to copy, arrows/PageUp/PageDown or

@@ -361,6 +361,10 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
         && persisted.merged
         && persisted.active == View::Explorer
         && persisted.usage_active;
+    let mut tools_on_open = pinned.is_none()
+        && persisted.merged
+        && persisted.active == View::Explorer
+        && persisted.tools_active;
     // The pane outlives its apps when switching between views.
     let mut shortcut_notice_shown = false;
     let result = loop {
@@ -373,6 +377,7 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
                     search: std::mem::take(&mut search_on_open),
                     quick_open: std::mem::take(&mut quick_open_on_open),
                     usage: std::mem::take(&mut usage_on_open),
+                    tools: std::mem::take(&mut tools_on_open),
                     graph: false,
                 },
                 &mut shortcut_notice_shown,
@@ -625,6 +630,7 @@ struct OpenOn {
     search: Option<bool>,
     quick_open: bool,
     usage: bool,
+    tools: bool,
     /// Source Control: the commit graph.
     graph: bool,
 }
@@ -648,6 +654,9 @@ fn run_explorer(
     }
     if open_on.usage {
         app.open_usage();
+    }
+    if open_on.tools {
+        app.open_tools();
     }
     loop {
         terminal.draw(|frame| app.draw(frame))?;

@@ -497,6 +497,14 @@ pub fn usage_icon(theme: IconTheme) -> &'static str {
     }
 }
 
+/// Theme-matched icon for the Tools view (shared mise tools per machine).
+pub fn tools_icon(theme: IconTheme) -> &'static str {
+    match theme {
+        IconTheme::Material => "\u{f0ad}",
+        IconTheme::Emoji => "🧰",
+    }
+}
+
 /// Theme-matched ⚙ settings glyph.
 pub fn gear_icon(theme: IconTheme) -> &'static str {
     match theme {

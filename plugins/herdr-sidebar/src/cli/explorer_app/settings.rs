@@ -52,6 +52,12 @@ impl App {
                 true,
             ),
             (
+                Setting::AutoHideBelow,
+                "Auto-hide below",
+                sidebar::auto_hide_below_label(self.sidebar_state.auto_hide_below),
+                true,
+            ),
+            (
                 Setting::IconTheme,
                 "Icon theme",
                 match self.theme {
@@ -67,6 +73,10 @@ impl App {
                 self.sidebar_state.color_theme.label().to_string(),
                 true,
             ),
+            {
+                let (label, value) = self.sidebar_state.syntax_theme_row();
+                (Setting::SyntaxTheme, label, value, true)
+            },
             (
                 Setting::PreviewPlacement,
                 "Preview opens in",
@@ -115,6 +125,17 @@ impl App {
                 true,
             ),
             (
+                Setting::LetterHotkeys,
+                sidebar::LETTER_HOTKEYS_LABEL,
+                if self.sidebar_state.letter_hotkeys {
+                    "on"
+                } else {
+                    "off"
+                }
+                .into(),
+                true,
+            ),
+            (
                 Setting::AutoOpen,
                 "Auto-open sidebar",
                 if self.sidebar_state.auto_open {
@@ -126,9 +147,9 @@ impl App {
                 true,
             ),
             (
-                Setting::StrictToggle,
-                "Strict toggle",
-                if self.sidebar_state.strict_toggle {
+                Setting::CloseLonelyTab,
+                sidebar::CLOSE_LONELY_TAB_LABEL,
+                if self.sidebar_state.close_lonely_tab {
                     "on"
                 } else {
                     "off"
@@ -137,9 +158,9 @@ impl App {
                 true,
             ),
             (
-                Setting::AutoClose,
-                "Close when alone",
-                if self.sidebar_state.auto_close {
+                Setting::StrictToggle,
+                "Strict toggle",
+                if self.sidebar_state.strict_toggle {
                     "on"
                 } else {
                     "off"
@@ -198,6 +219,17 @@ impl App {
                 true,
             ),
             (
+                Setting::ConfirmGitOps,
+                gitconfirm::SETTING_LABEL,
+                if self.sidebar_state.confirm_git_ops {
+                    "on"
+                } else {
+                    "off"
+                }
+                .to_string(),
+                true,
+            ),
+            (
                 Setting::Folder,
                 "Change folder…",
                 self.tree.root_name(),
@@ -233,12 +265,16 @@ impl App {
                     sidebar::update_state(|state| state.dock_right = !state.dock_right);
             }
             Setting::SidebarWidth => self.adjust_sidebar_width(true),
+            Setting::AutoHideBelow => self.adjust_auto_hide_below(true),
             Setting::IconTheme => self.set_theme(self.theme.toggled()),
             Setting::ColorTheme => {
                 self.sidebar_state = sidebar::update_state(|state| {
                     state.color_theme = state.color_theme.next();
                 });
                 set_color_theme(self.sidebar_state.color_theme);
+            }
+            Setting::SyntaxTheme => {
+                self.sidebar_state = sidebar::update_state(sidebar::State::cycle_syntax_theme);
             }
             Setting::PreviewPlacement => {
                 self.sidebar_state = sidebar::update_state(|state| {
@@ -266,17 +302,22 @@ impl App {
                 self.sidebar_state =
                     sidebar::update_state(|state| state.show_hotkeys = !state.show_hotkeys);
             }
+            Setting::LetterHotkeys => {
+                self.sidebar_state =
+                    sidebar::update_state(|state| state.letter_hotkeys = !state.letter_hotkeys);
+            }
             Setting::AutoOpen => {
                 self.sidebar_state =
                     sidebar::update_state(|state| state.auto_open = !state.auto_open);
             }
+            Setting::CloseLonelyTab => {
+                self.sidebar_state = sidebar::update_state(|state| {
+                    state.close_lonely_tab = !state.close_lonely_tab;
+                });
+            }
             Setting::StrictToggle => {
                 self.sidebar_state =
                     sidebar::update_state(|state| state.strict_toggle = !state.strict_toggle);
-            }
-            Setting::AutoClose => {
-                self.sidebar_state =
-                    sidebar::update_state(|state| state.auto_close = !state.auto_close);
             }
             Setting::SyncView => {
                 self.sidebar_state =
@@ -289,7 +330,7 @@ impl App {
             Setting::FollowCwd => {
                 self.sidebar_state =
                     sidebar::update_state(|state| state.follow_cwd = !state.follow_cwd);
-                self.cwd_follower.borrow_mut().reset();
+                self.sidebar_activity.borrow_mut().reset_follower();
             }
             Setting::GitDecorations => {
                 self.sidebar_state =
@@ -303,6 +344,11 @@ impl App {
                 });
                 self.rediscover_repos();
                 self.request_decorations(true);
+            }
+            Setting::ConfirmGitOps => {
+                self.sidebar_state = sidebar::update_state(|state| {
+                    state.confirm_git_ops = !state.confirm_git_ops;
+                });
             }
             Setting::Folder => {
                 self.overlay = None;
@@ -377,7 +423,7 @@ impl App {
             Style::default().bold(),
         )));
         lines.extend(hint_lines);
-        lines.push(Line::from(" click/⏎ · ←/→ width · esc".dim()));
+        lines.push(Line::from(" click/⏎ · ←/→ adjust · esc".dim()));
 
         frame.render_widget(Clear, popup);
         frame.render_widget(

@@ -228,10 +228,7 @@ pub fn pin_target(target: &PreviewTarget, doc_key: &str) -> bool {
             "tokens": { TOKEN_PINNED: "1" },
         }),
     );
-    let _ = ipc::call_text(
-        "tab.rename",
-        serde_json::json!({ "tab_id": target.tab_id, "label": tab_label(doc_key, true) }),
-    );
+    rename_tab_if_changed(&target.tab_id, &tab_label(doc_key, true));
     true
 }
 

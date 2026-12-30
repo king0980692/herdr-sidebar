@@ -19,18 +19,19 @@ use unicode_width::UnicodeWidthChar;
 
 use herdr_sidebar::actions::{self, MenuAction, MenuEntry};
 use herdr_sidebar::branch_ui::{BranchPicker, FooterZones, PickerAction, draw_git_footer};
-use herdr_sidebar::git::{Git, Status};
+use herdr_sidebar::git::{Git, Status, SyncTarget};
+use herdr_sidebar::gitconfirm;
 use herdr_sidebar::gitdeco::{Decorations, RepoStatus};
 use herdr_sidebar::icons::{IconTheme, icon};
-use herdr_sidebar::ipc;
 use herdr_sidebar::state::{self as sidebar, View};
 use herdr_sidebar::tree::{Row, Tree};
 use herdr_sidebar::ui::{
-    TitleAction, activity_button_style, activity_icons, chrome_button_style, draw_activity_caps,
-    draw_scrollbar, gear_icon, hits, hits_activity_button, hits_collapse_button, hover_style,
-    icon_style as ui_icon_style, input_tail, keep_visible_scroll, palette, selection_style,
-    set_color_theme, sibling_panes_of, status_color, title_action_icon, title_action_spans,
-    title_actions_visible, title_actions_width, truncate_to, wrap_footer_message, wrap_hints,
+    LETTER_HOTKEYS_NOTICE, SETTINGS_KEY, TitleAction, activity_button_style, activity_icons,
+    chrome_button_style, draw_activity_caps, draw_scrollbar, fit_menu_hint, gear_icon, hits,
+    hits_activity_button, hits_collapse_button, hover_style, icon_style as ui_icon_style,
+    ignore_letter_hotkey, input_tail, keep_visible_scroll, palette, selection_style,
+    set_color_theme, status_color, title_action_icon, title_action_spans, title_actions_visible,
+    title_actions_width, truncate_to, wrap_footer_message, wrap_hints,
 };
 
 use herdr_sidebar::state::Exit;
@@ -130,6 +131,11 @@ enum Overlay {
         path: PathBuf,
         is_dir: bool,
     },
+    /// The opt-in y/N before the Git footer's Sync (`confirm_git_ops`).
+    ConfirmSync {
+        target: SyncTarget,
+        prompt: String,
+    },
     /// The ⚙ settings modal: mouse-toggleable panel settings.
     Settings {
         selected: usize,
@@ -225,21 +231,25 @@ enum Setting {
     UnifiedSidebar,
     DockRight,
     SidebarWidth,
+    AutoHideBelow,
     IconTheme,
     ColorTheme,
+    SyntaxTheme,
     PreviewPlacement,
     CustomEditorCommand,
     CustomEditorClick,
     AutoOpen,
+    CloseLonelyTab,
     StrictToggle,
-    AutoClose,
     SyncView,
     FocusOnOpen,
     FollowCwd,
     HiddenFiles,
     Hotkeys,
+    LetterHotkeys,
     GitDecorations,
     GitFooter,
+    ConfirmGitOps,
     Folder,
 }
 
@@ -266,6 +276,9 @@ pub struct App {
     /// Whole tab area width from the last layout snapshot. A divider drag
     /// changes only this pane; surrounding terminal chrome changes this too.
     last_layout_width: Option<i64>,
+    /// Auto-hide in narrow tabs (⚙ Settings); disarmed while the user keeps
+    /// a sidebar they opened in an already-narrow tab.
+    auto_hide: herdr_sidebar::autohide::Latch,
     last_height: u16,
     page: usize,
     /// Row index under the mouse cursor, for the hover highlight.
@@ -341,20 +354,9 @@ pub struct App {
     last_preview: Option<(String, herdr_sidebar::viewer::PreviewTarget)>,
     /// Last heartbeat stamp, throttling the token refresh.
     last_beat: std::time::Instant,
-    /// When the sibling cwd was last sampled, and whether focus was in this
-    /// tab then (sample fast while it is, at the heartbeat pace otherwise).
-    last_follow: std::time::Instant,
-    follow_fast: bool,
-    /// This pane's tab (learned from the first sample) and the mtime its
-    /// focus marker had when last checked.
-    my_tab: Option<String>,
-    focus_seen: Option<std::time::SystemTime>,
-    /// A native folder picker running on a background thread; its result
-    /// arrives here (None = cancelled).
+    /// Result of the background native folder picker (None = cancelled).
     picking: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
-    /// Shared across full app rebuilds and unified-view switches so manual
-    /// folder precedence is not lost when this view is recreated.
-    cwd_follower: std::rc::Rc<std::cell::RefCell<herdr_sidebar::launch::CwdFollower>>,
+    sidebar_activity: std::rc::Rc<std::cell::RefCell<herdr_sidebar::focus::SidebarActivity>>,
     /// Every repository the tree can see — the containing one plus child
     /// repos, exactly the set the Source Control view shows.
     repos: Vec<Git>,
@@ -384,7 +386,7 @@ pub struct App {
     search_result_rows: Vec<(Rect, usize)>,
     search_scroll: usize,
     search_snap: bool,
-    pending_unified_width: Option<(u16, std::time::Instant)>,
+    pending_unified_width: Option<herdr_sidebar::ensure::PendingUnifiedClose>,
 }
 
 /// How long two clicks on the same row still count as a double click.
@@ -431,7 +433,7 @@ struct SearchZones {
 impl App {
     pub fn new(
         root: PathBuf,
-        cwd_follower: std::rc::Rc<std::cell::RefCell<herdr_sidebar::launch::CwdFollower>>,
+        sidebar_activity: std::rc::Rc<std::cell::RefCell<herdr_sidebar::focus::SidebarActivity>>,
     ) -> Self {
         let header = header_path(&root);
         let mut tree = Tree::new(root);
@@ -471,6 +473,10 @@ impl App {
             pane_ctl,
             last_width: sidebar_state.sidebar_width,
             last_layout_width,
+            auto_hide: herdr_sidebar::autohide::Latch::new(
+                sidebar_state.auto_hide_below,
+                last_layout_width,
+            ),
             last_height: 24,
             page: 20,
             hovered: None,
@@ -509,12 +515,8 @@ impl App {
             last_click: None,
             last_preview: None,
             last_beat: std::time::Instant::now(),
-            last_follow: std::time::Instant::now(),
-            follow_fast: true,
-            my_tab: None,
-            focus_seen: None,
             picking: None,
-            cwd_follower,
+            sidebar_activity,
             repos,
             deco: Decorations::empty(),
             // Overwritten when the first background refresh is queued below.
@@ -548,7 +550,6 @@ impl App {
     /// the sidebar (an agent editing files, a commit in another pane) show up
     /// on their own. Self-throttling, so the event loop may call it freely.
     pub fn tick(&mut self) {
-        self.sync_shared_settings();
         self.sync_shared_tree();
         self.collect_quick_index();
         self.collect_usage();
@@ -570,12 +571,6 @@ impl App {
             return;
         }
         self.request_decorations(false);
-    }
-
-    /// Focus is in this tab: wake the event loop more often, so a `cd` next
-    /// to the sidebar shows up within a fraction of a second.
-    pub fn follows_fast(&self) -> bool {
-        self.follow_fast && self.sidebar_state.follow_cwd
     }
 
     /// A too-long selected / hovered name is scrolling: redraw at animation
@@ -640,16 +635,22 @@ impl App {
         None
     }
 
-    fn sync_shared_settings(&mut self) {
+    pub fn sync_shared_settings(&mut self) {
         let shared = sidebar::load_state();
+        self.sync_follow_setting(shared.follow_cwd);
         self.sidebar_state.dock_right = shared.dock_right;
         self.sidebar_state.strict_toggle = shared.strict_toggle;
-        self.sidebar_state.auto_close = shared.auto_close;
         self.sidebar_state.sync_view = shared.sync_view;
         self.sidebar_state.focus_on_open = shared.focus_on_open;
         self.sidebar_state.custom_editor_on_click = shared.custom_editor_on_click;
+        self.sidebar_state.auto_hide_below = shared.auto_hide_below;
+        self.sidebar_state.confirm_git_ops = shared.confirm_git_ops;
+        self.sidebar_state.close_lonely_tab = shared.close_lonely_tab;
+        self.sidebar_state.letter_hotkeys = shared.letter_hotkeys;
         let old_git_footer = self.sidebar_state.show_git_footer;
         self.sidebar_state.show_git_footer = shared.show_git_footer;
+        self.sidebar_state.syntax_dark = shared.syntax_dark;
+        self.sidebar_state.syntax_light = shared.syntax_light;
         if shared.color_theme != self.sidebar_state.color_theme {
             self.sidebar_state.color_theme = shared.color_theme;
             set_color_theme(shared.color_theme);
@@ -700,7 +701,15 @@ impl App {
                 .zip(layout_width)
                 .is_some_and(|(before, now)| before != now);
             self.last_layout_width = layout_width.or(self.last_layout_width);
-            if !unified_close_completed && surrounding_changed {
+            // The files dock is shown and hidden by herdr, never by itself.
+            let auto_hide = !herdr_sidebar::host::is_dock()
+                && layout_width.is_some_and(|width| {
+                    self.auto_hide
+                        .observe(self.sidebar_state.auto_hide_below, width)
+                });
+            if !unified_close_completed && auto_hide {
+                self.auto_hide_now();
+            } else if !unified_close_completed && surrounding_changed {
                 ctl.resize_preferred(
                     width,
                     self.sidebar_state.sidebar_width,
@@ -714,8 +723,8 @@ impl App {
     /// a sidebar, so periodic refreshes back off while this pane is not
     /// focused; explicit refresh/stage actions pass `force = true`.
     fn request_decorations(&mut self, force: bool) {
-        self.last_deco = std::time::Instant::now();
         if !self.sidebar_state.git_deco && !self.sidebar_state.show_git_footer {
+            self.last_deco = std::time::Instant::now();
             self.deco = Decorations::empty();
             self.deco_rx = None;
             self.git_footer_status = None;
@@ -723,9 +732,10 @@ impl App {
             self.deco_backoff_until.clear();
             return;
         }
-        if self.deco_rx.is_some() || (!force && !self.pane_is_focused()) {
+        if self.deco_rx.is_some() || (!force && !self.sidebar_activity.borrow().pane_is_focused()) {
             return;
         }
+        self.last_deco = std::time::Instant::now();
         let ignored_backoffs = self.deco_backoff_until.clone();
         let scan_now = std::time::Instant::now();
         let include_ignored = self.sidebar_state.git_deco;
@@ -805,15 +815,6 @@ impl App {
         }
     }
 
-    fn pane_is_focused(&self) -> bool {
-        let Some(pane_id) = self.pane_ctl.as_ref().map(|ctl| ctl.pane_id.as_str()) else {
-            return true;
-        };
-        ipc::call_text("pane.list", serde_json::json!({}))
-            .ok()
-            .is_some_and(|json| pane_focused_in(&json, pane_id))
-    }
-
     /// Rediscover the repositories under the current root — after a re-root,
     /// or an explicit refresh that may have added or removed one.
     fn rediscover_repos(&mut self) {
@@ -838,33 +839,7 @@ impl App {
             return;
         }
         self.poll_unified_close();
-        // Following a neighbour's `cd`: every 200ms while focus is in this
-        // tab (you are typing next to it), else at the 5s heartbeat pace —
-        // ~20 background sidebars need not each poll pane.list five times a second.
-        // Focus just entered this tab (the focus hook touched our marker):
-        // sample now and keep sampling fast.
-        if let Some(tab) = &self.my_tab {
-            let touched = std::fs::metadata(herdr_sidebar::launch::focus_marker(tab))
-                .and_then(|m| m.modified())
-                .ok();
-            if touched.is_some() && touched != self.focus_seen {
-                let first = self.focus_seen.is_none();
-                self.focus_seen = touched;
-                if !first {
-                    self.follow_fast = true;
-                    self.last_follow -= std::time::Duration::from_secs(5);
-                }
-            }
-        }
-        let follow_every = if self.follow_fast {
-            std::time::Duration::from_millis(200)
-        } else {
-            std::time::Duration::from_secs(5)
-        };
-        if self.last_follow.elapsed() >= follow_every {
-            self.last_follow = std::time::Instant::now();
-            self.follow_sibling_cwd();
-        }
+        self.follow_sibling_cwd();
         if self.last_beat.elapsed() < std::time::Duration::from_secs(5) {
             return;
         }
@@ -887,9 +862,9 @@ impl App {
         let root = self.tree.root_path();
         let follow_cwd = self.sidebar_state.follow_cwd;
         let (step, settings_changed) = {
-            let mut follower = self.cwd_follower.borrow_mut();
-            let dock = follower
-                .dock
+            let mut activity = self.sidebar_activity.borrow_mut();
+            let dock = activity
+                .dock_follow()
                 .get_or_insert_with(herdr_sidebar::dock::DockFollow::default);
             match dock.poll(&root, follow_cwd) {
                 Some(step) => (Some(step), dock.settings_changed()),
@@ -911,51 +886,45 @@ impl App {
     }
 
     fn poll_unified_close(&mut self) -> bool {
-        let Some((target, started)) = self.pending_unified_width else {
+        use herdr_sidebar::ensure::UnifiedClose;
+
+        let Some(pending) = &mut self.pending_unified_width else {
             return false;
         };
-        let Some(pane_id) = self.pane_ctl.as_ref().map(|ctl| ctl.pane_id.clone()) else {
-            self.pending_unified_width = None;
-            return false;
-        };
-        let Ok(json) = herdr_sidebar::ipc::call_text("pane.list", serde_json::json!({})) else {
-            return false;
-        };
-        if sibling_panes_of(&json, &pane_id, MY_VIEW.other()).is_empty() {
-            self.pending_unified_width = None;
-            if let Some(ctl) = &self.pane_ctl {
-                ctl.resize_to(self.last_width, target, self.sidebar_state.dock_right);
+        match pending.poll() {
+            UnifiedClose::Waiting => false,
+            UnifiedClose::Closed(width) => {
+                self.pending_unified_width = None;
+                if let Some(ctl) = &self.pane_ctl {
+                    ctl.resize_to(self.last_width, width, self.sidebar_state.dock_right);
+                }
+                true
             }
-            return true;
+            UnifiedClose::TimedOut => {
+                self.pending_unified_width = None;
+                self.sidebar_state = sidebar::update_state(|state| {
+                    state.merged = false;
+                    state.active = MY_VIEW;
+                });
+                self.apply_identity();
+                self.notice = Some("Source Control stayed open; unified mode cancelled".into());
+                false
+            }
         }
-        if started.elapsed() >= std::time::Duration::from_secs(2) {
-            self.pending_unified_width = None;
-            self.sidebar_state = sidebar::update_state(|state| {
-                state.merged = false;
-                state.active = MY_VIEW;
-            });
-            self.apply_identity();
-            self.notice = Some("Source Control stayed open; unified mode cancelled".into());
+    }
+
+    fn sync_follow_setting(&mut self, enabled: bool) {
+        if self.sidebar_state.follow_cwd != enabled {
+            self.sidebar_state.follow_cwd = enabled;
+            self.sidebar_activity.borrow_mut().reset_follower();
         }
-        false
     }
 
     fn follow_sibling_cwd(&mut self) {
-        if !self.sidebar_state.follow_cwd || self.overlay.is_some() || self.picking.is_some() {
-            return;
-        }
-        let Some(ctl) = &self.pane_ctl else { return };
-        let Ok(panes) = herdr_sidebar::ipc::call_text("pane.list", serde_json::json!({})) else {
-            return;
-        };
-        self.follow_fast = herdr_sidebar::launch::tab_has_focus(&panes, &ctl.pane_id);
-        if self.my_tab.is_none() {
-            self.my_tab = herdr_sidebar::launch::tab_of_pane(&panes, &ctl.pane_id);
-        }
-        let target = self
-            .cwd_follower
-            .borrow_mut()
-            .next_cwd(&panes, &ctl.pane_id);
+        let follow =
+            self.sidebar_state.follow_cwd && self.overlay.is_none() && self.picking.is_none();
+        let needs_focus = self.sidebar_state.git_deco || self.sidebar_state.show_git_footer;
+        let target = self.sidebar_activity.borrow_mut().poll(follow, needs_focus);
         if let Some(target) = target
             && Path::new(&target) != self.tree.root_path()
         {
@@ -1070,6 +1039,18 @@ impl App {
         self.close(true);
     }
 
+    /// The tab became too narrow (⚙ Auto-hide): close our pane without a
+    /// snooze marker, so the quiet ensure hook docks it again once the tab
+    /// is wide. Never the tab's last pane: that would close the whole tab.
+    fn auto_hide_now(&mut self) {
+        let Some(ctl) = &self.pane_ctl else { return };
+        let company = herdr_sidebar::ipc::call_text("pane.list", serde_json::json!({}))
+            .is_ok_and(|json| herdr_sidebar::autohide::has_company(&json, &ctl.pane_id));
+        if company {
+            self.close(false);
+        }
+    }
+
     fn close(&mut self, snooze: bool) {
         // The files dock stays: herdr shows or hides it.
         if herdr_sidebar::host::is_dock() {
@@ -1121,12 +1102,13 @@ impl App {
         });
         self.apply_identity();
         if on {
-            let width = self.last_width;
-            match self.close_other_standalone_pane() {
-                Ok(true) => {
-                    self.pending_unified_width = Some((width, std::time::Instant::now()));
-                }
-                Ok(false) => {}
+            let Some(ctl) = &self.pane_ctl else { return };
+            match herdr_sidebar::ensure::PendingUnifiedClose::request(
+                &ctl.pane_id,
+                MY_VIEW.other(),
+                self.last_width,
+            ) {
+                Ok(pending) => self.pending_unified_width = pending,
                 Err(error) => {
                     self.sidebar_state = sidebar::update_state(|state| {
                         state.merged = false;
@@ -1151,25 +1133,6 @@ impl App {
             state.search_active = false;
         });
         Some(Exit::Switch)
-    }
-
-    /// Close the other panel's standalone pane in our tab, if one is open.
-    fn close_other_standalone_pane(&self) -> std::io::Result<bool> {
-        let Some(ctl) = &self.pane_ctl else {
-            return Ok(false);
-        };
-        let json = herdr_sidebar::ipc::call_text("pane.list", serde_json::json!({}))?;
-        let ids = sibling_panes_of(&json, &ctl.pane_id, MY_VIEW.other());
-        if ids.is_empty() {
-            return Ok(false);
-        }
-        let mut failure = None;
-        for id in ids {
-            if let Err(error) = herdr_sidebar::ensure::request_close(&json, &id) {
-                failure.get_or_insert(error);
-            }
-        }
-        failure.map_or(Ok(true), Err)
     }
 
     /// Open the other view in a fresh pane beside this one (detach).
@@ -1236,8 +1199,25 @@ impl App {
     }
 
     /// Handle one key press; `Some(exit)` ends the event loop.
-    pub fn on_key(&mut self, key: KeyEvent) -> Option<Exit> {
+    pub fn on_key(&mut self, key: KeyEvent, shortcut_notice_shown: &mut bool) -> Option<Exit> {
         if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        if (self.overlay.is_none() || self.search_text_unfocused())
+            && ignore_letter_hotkey(key, self.sidebar_state.letter_hotkeys)
+        {
+            if !std::mem::replace(shortcut_notice_shown, true) {
+                self.notice = Some(LETTER_HOTKEYS_NOTICE.into());
+            }
+            return None;
+        }
+        if key.code == SETTINGS_KEY
+            && key.modifiers.is_empty()
+            && (self.overlay.is_none()
+                || matches!(self.overlay, Some(Overlay::ContentSearch { .. })))
+        {
+            self.notice = None;
+            self.open_settings();
             return None;
         }
         if key.code == KeyCode::Char('q')
@@ -1437,6 +1417,18 @@ impl App {
             KeyCode::Char('b') => self.hide(),
             KeyCode::Char('c') => self.change_folder_dialog(),
             KeyCode::Char('m') => self.open_menu_for_selection(),
+            KeyCode::Char('t') => {
+                let dir = match self.selected_row() {
+                    Some(row) if row.is_dir => row.path.clone(),
+                    Some(row) => row
+                        .path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.tree.root_path()),
+                    None => self.tree.root_path(),
+                };
+                self.open_in_new_tab(&dir);
+            }
             KeyCode::Char('s') => self.open_settings(),
             KeyCode::Char('1') => self.open_usage(),
             KeyCode::Char('2') => return self.switch_to(View::Explorer),
@@ -1675,11 +1667,13 @@ impl App {
             OpenContent(PathBuf, usize),
             ToggleSetting(usize),
             AdjustWidth(bool),
+            AdjustAutoHide(bool),
             DeleteConfirmed(PathBuf, bool),
             UsageRefresh,
             UsageScroll(isize),
             UsageCard(isize),
             UsageFold(Option<bool>),
+            SyncConfirmed(SyncTarget),
             Picker(PickerAction),
         }
         let settings = self.settings_rows();
@@ -1704,6 +1698,16 @@ impl App {
                     if settings.get(*selected).map(|row| row.0) == Some(Setting::SidebarWidth) =>
                 {
                     Cmd::AdjustWidth(true)
+                }
+                KeyCode::Left | KeyCode::Char('h')
+                    if settings.get(*selected).map(|row| row.0) == Some(Setting::AutoHideBelow) =>
+                {
+                    Cmd::AdjustAutoHide(false)
+                }
+                KeyCode::Right | KeyCode::Char('l')
+                    if settings.get(*selected).map(|row| row.0) == Some(Setting::AutoHideBelow) =>
+                {
+                    Cmd::AdjustAutoHide(true)
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => Cmd::ToggleSetting(*selected),
                 _ => Cmd::Nothing,
@@ -2014,6 +2018,10 @@ impl App {
                 }
                 _ => Cmd::Close,
             },
+            Some(Overlay::ConfirmSync { target, .. }) => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Cmd::SyncConfirmed(target.clone()),
+                _ => Cmd::Close,
+            },
             None => Cmd::Nothing,
         };
         match cmd {
@@ -2053,12 +2061,18 @@ impl App {
             Cmd::UsageScroll(delta) => {
                 self.usage_scroll = self.usage_scroll.saturating_add_signed(delta);
             }
+            Cmd::AdjustAutoHide(wider) => self.adjust_auto_hide_below(wider),
             Cmd::DeleteConfirmed(path, is_dir) => {
                 self.overlay = None;
                 match actions::delete(&path, is_dir) {
                     Ok(()) => self.refresh_tree(),
                     Err(err) => self.notice = Some(format!("delete failed: {err}")),
                 }
+            }
+            Cmd::SyncConfirmed(target) => {
+                // Resume a Search overlay parked under the prompt (else → tree).
+                self.overlay = self.suspended_search.take();
+                self.start_git_footer_sync(Some(target));
             }
             Cmd::Picker(action) => self.handle_picker_action(action),
         }
@@ -2235,8 +2249,31 @@ impl App {
         let Some(status) = &self.git_footer_status else {
             return;
         };
-        if !status.has_upstream {
+        if self.sidebar_state.confirm_git_ops {
+            let Some(git) = self.repos.first() else {
+                return;
+            };
+            let target = match git.sync_target() {
+                Ok(target) => target,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
+                }
+            };
+            let prompt = target.prompt(status);
+            // A notice would mask the prompt (footer_message shows it first).
+            self.notice = None;
+            self.suspend_search_for_modal();
+            self.overlay = Some(Overlay::ConfirmSync { target, prompt });
+        } else if status.has_upstream {
+            self.start_git_footer_sync(None);
+        } else {
             self.notice = Some("no upstream to sync with".into());
+        }
+    }
+
+    fn start_git_footer_sync(&mut self, target: Option<SyncTarget>) {
+        if self.git_syncing.is_some() {
             return;
         }
         let Some(git) = self.repos.first().cloned() else {
@@ -2244,7 +2281,11 @@ impl App {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(git.sync());
+            let result = match target {
+                Some(target) => git.sync_confirmed(&target),
+                None => git.sync(),
+            };
+            let _ = tx.send(result);
         });
         self.git_syncing = Some(rx);
     }
@@ -2310,6 +2351,28 @@ impl App {
                 Err(error) => format!("custom editor failed: {error}"),
             },
         );
+    }
+
+    /// `t` / the context menu: a new herdr tab with a shell in `dir`.
+    fn open_in_new_tab(&mut self, dir: &Path) {
+        let Some(pane_id) = self
+            .pane_ctl
+            .as_ref()
+            .map(|control| control.pane_id.clone())
+        else {
+            self.notice = Some("new tab needs a herdr pane".into());
+            return;
+        };
+        self.notice = Some(match actions::open_in_new_tab(&pane_id, dir) {
+            Ok(label) => format!("opened tab: {label}"),
+            Err(error) => format!("new tab failed: {error}"),
+        });
+    }
+
+    fn adjust_auto_hide_below(&mut self, wider: bool) {
+        self.sidebar_state = sidebar::update_state(|state| {
+            state.auto_hide_below = sidebar::step_auto_hide_below(state.auto_hide_below, wider);
+        });
     }
 
     /// `c` / the context menu: the NATIVE folder picker, on a background
@@ -2395,7 +2458,7 @@ impl App {
         }
         let root = std::env::current_dir().unwrap_or(target);
         if manual && self.sidebar_state.follow_cwd {
-            self.cwd_follower.borrow_mut().mark_manual_folder();
+            self.sidebar_activity.borrow_mut().mark_manual_folder();
         }
         self.rebuild_at_root(root);
         // Only confirm an explicit folder change; an automatic cwd-follow
@@ -2407,8 +2470,8 @@ impl App {
 
     fn rebuild_at_root(&mut self, root: PathBuf) {
         let graph_open = matches!(self.overlay, Some(Overlay::GitGraph(_)));
-        let cwd_follower = std::rc::Rc::clone(&self.cwd_follower);
-        *self = App::new(root, cwd_follower);
+        let activity = std::rc::Rc::clone(&self.sidebar_activity);
+        *self = App::new(root, activity);
         if graph_open {
             self.open_git_graph();
         }
@@ -3023,26 +3086,6 @@ fn truncate_path_tail(label: &str, max: usize) -> String {
     }
     let tail = reversed.into_iter().rev().collect::<String>();
     format!("…{tail}")
-}
-
-fn pane_focused_in(pane_list_json: &str, pane_id: &str) -> bool {
-    let Ok(value) =
-        serde_json::from_str::<serde_json::Value>(pane_list_json.trim_start_matches('\u{feff}'))
-    else {
-        return false;
-    };
-    value
-        .get("result")
-        .and_then(|result| result.get("panes"))
-        .and_then(|panes| panes.as_array())
-        .and_then(|panes| {
-            panes
-                .iter()
-                .find(|pane| pane.get("pane_id").and_then(|id| id.as_str()) == Some(pane_id))
-        })
-        .and_then(|pane| pane.get("focused"))
-        .and_then(|focused| focused.as_bool())
-        .unwrap_or(false)
 }
 
 /// The right-aligned decoration for a status letter (issue #19): the letter
@@ -4236,17 +4279,6 @@ mod tests {
             root.join("src")
         );
         assert_eq!(create_target_dir(None, root.clone()), root);
-    }
-
-    #[test]
-    fn focused_pane_detection_is_scoped_to_our_pane_id() {
-        let panes = r#"{"result":{"panes":[
-            {"pane_id":"w1:p1","focused":false},
-            {"pane_id":"w1:p2","focused":true}
-        ]}}"#;
-        assert!(!pane_focused_in(panes, "w1:p1"));
-        assert!(pane_focused_in(panes, "w1:p2"));
-        assert!(!pane_focused_in("garbage", "w1:p2"));
     }
 
     /// The rendered text of a row, decorations included.

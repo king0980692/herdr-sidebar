@@ -233,6 +233,7 @@ impl App {
                 let Some((path, _)) = target else { return };
                 self.stage(&path);
             }
+            MenuAction::OpenInNewTab => self.open_in_new_tab(&create_dir),
             MenuAction::Reveal => {
                 let (path, directory) = target.unwrap_or_else(|| (self.tree.root_path(), true));
                 actions::reveal(&path, directory);

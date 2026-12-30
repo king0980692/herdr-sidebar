@@ -15,7 +15,7 @@ use std::io::Read;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::{ensure, launch, state, viewer};
+use crate::{ensure, focus::SidebarActivity, launch, state, viewer};
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use state::{Exit, View};
 
@@ -28,6 +28,7 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
     let mode = arg(0);
     match mode.as_deref() {
         Some("--ensure") => return ensure::run(ensure::Mode::Ensure),
+        Some("--reap") => return ensure::run(ensure::Mode::Reap),
         Some("--toggle") => {
             return ensure::run(ensure::Mode::Toggle(View::Explorer));
         }
@@ -50,7 +51,6 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
             return crate::updates::run().map_err(std::io::Error::other);
         }
         Some("--refresh-sidebars") => return crate::updates::refresh(),
-        Some("--autoclose") => return ensure::autoclose(),
         // Debug aid: what the Usage view would show, as text.
         Some("--usage") => {
             for provider in crate::usage::fetch_all() {
@@ -231,7 +231,9 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
             // The viewer is its own process: it must apply the persisted
             // color theme itself, or a preview pane keeps the default palette
             // (and a dark syntax theme) whatever the user chose.
-            crate::ui::set_color_theme(state::load_state().color_theme);
+            let persisted = state::load_state();
+            crate::ui::set_color_theme(persisted.color_theme);
+            crate::syntax::set_themes(persisted.syntax_dark, persisted.syntax_light);
             return viewer::run(std::path::Path::new(&control));
         }
         Some("--view") => {}
@@ -240,7 +242,7 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
         Some(other) => {
             eprintln!("herdr-sidebar: unknown argument `{other}`");
             eprintln!(
-                "usage: herdr-sidebar [--view explorer|git|--preview [ctl]|--run-custom-editor|--ensure|--toggle|--toggle-git|--show-explorer|--show-search|--show-git|--quick-open|--launch-decision [git]|--focused-pane|--pane-has-token <id>|--open-plan|--focused-tab|--auto-open|--focus-on-open|--dock-right]"
+                "usage: herdr-sidebar [--view explorer|git|--preview [ctl]|--run-custom-editor|--ensure|--reap|--toggle|--toggle-git|--show-explorer|--show-search|--show-git|--quick-open|--launch-decision [git]|--focused-pane|--pane-has-token <id>|--open-plan|--focused-tab|--auto-open|--focus-on-open|--dock-right]"
             );
             std::process::exit(2);
         }
@@ -315,8 +317,19 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
     // itself (the app loops haven't started yet, and a token-less pane gets
     // REPLACE-killed by the corpse rule while the user reads the prompt).
     crate::fontsetup::maybe_prompt(&mut terminal, view, persisted.merged)?;
-    let cwd_follower = Rc::new(RefCell::new(launch::CwdFollower::default()));
-    let workspace_label = workspace_label();
+    // The dock is not a tab member: it follows the viewed location (see
+    // `dock`), so it has no tab focus or membership to track.
+    let activity = Rc::new(RefCell::new(if docked {
+        SidebarActivity::default()
+    } else {
+        SidebarActivity::from_env()
+    }));
+    let workspace_id = activity
+        .borrow()
+        .workspace_id()
+        .map(str::to_owned)
+        .or_else(|| std::env::var("HERDR_WORKSPACE_ID").ok());
+    let workspace_label = live_workspace_label(workspace_id.as_deref()).unwrap_or_default();
     let spawn_cwd = std::env::current_dir()?;
     let root_key = remembered_root_key(&workspace_label, &spawn_cwd);
     // Resolved ONCE per process. A view switch rebuilds the app but keeps
@@ -324,6 +337,7 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
     // (see `RootMemory`) silently re-root a healthy sidebar.
     let mut roots = RootMemory {
         root: resolve_root(&root_key, &workspace_label, &spawn_cwd)?,
+        workspace_id,
         startup_label: workspace_label,
         spawn_cwd,
         pending: false,
@@ -347,26 +361,32 @@ pub fn main_with_args(args: Vec<String>) -> std::io::Result<()> {
         && persisted.merged
         && persisted.active == View::Explorer
         && persisted.usage_active;
+    // The pane outlives its apps when switching between views.
+    let mut shortcut_notice_shown = false;
     let result = loop {
         let exit = match view {
             View::Explorer => run_explorer(
                 &mut terminal,
-                Rc::clone(&cwd_follower),
+                Rc::clone(&activity),
                 &mut roots,
-                std::mem::take(&mut search_on_open),
-                std::mem::take(&mut quick_open_on_open),
-                std::mem::take(&mut usage_on_open),
-                false,
+                OpenOn {
+                    search: std::mem::take(&mut search_on_open),
+                    quick_open: std::mem::take(&mut quick_open_on_open),
+                    usage: std::mem::take(&mut usage_on_open),
+                    graph: false,
+                },
+                &mut shortcut_notice_shown,
             ),
             // Source Control is the commit graph, inside the explorer.
             View::SourceControl => run_explorer(
                 &mut terminal,
-                Rc::clone(&cwd_follower),
+                Rc::clone(&activity),
                 &mut roots,
-                None,
-                false,
-                false,
-                true,
+                OpenOn {
+                    graph: true,
+                    ..OpenOn::default()
+                },
+                &mut shortcut_notice_shown,
             ),
         };
         match exit {
@@ -419,6 +439,7 @@ fn read_stdin() -> std::io::Result<String> {
 #[derive(Clone)]
 struct RootMemory {
     root: std::path::PathBuf,
+    workspace_id: Option<String>,
     startup_label: String,
     spawn_cwd: std::path::PathBuf,
     /// A root change not yet persisted because the live label was unknown.
@@ -432,8 +453,18 @@ struct RootMemory {
 const ROOT_SAVE_RETRY: Duration = Duration::from_secs(15);
 
 impl RootMemory {
-    fn record(&mut self, root: &std::path::Path) {
-        if let Some(key) = self.record_with(root, std::time::Instant::now, live_workspace_label) {
+    fn record(&mut self, root: &std::path::Path, activity: &SidebarActivity) {
+        let changed = root != self.root;
+        if !changed && (!self.pending || activity.tab_is_hidden()) {
+            return;
+        }
+        if changed && let Some(workspace) = activity.workspace_id() {
+            self.workspace_id = Some(workspace.to_owned());
+        }
+        let workspace = self.workspace_id.clone();
+        if let Some(key) = self.record_with(root, std::time::Instant::now, || {
+            live_workspace_label(workspace.as_deref())
+        }) {
             crate::state::save_root(&key, &self.root);
         }
         publish_pending(self);
@@ -466,7 +497,10 @@ impl RootMemory {
         }
         self.last_attempt = None;
         let root = self.root.clone();
-        if let Some(key) = self.save_key(&root, std::time::Instant::now(), live_workspace_label) {
+        let workspace = self.workspace_id.clone();
+        if let Some(key) = self.save_key(&root, std::time::Instant::now(), || {
+            live_workspace_label(workspace.as_deref())
+        }) {
             crate::state::save_root(&key, &self.root);
         } else {
             eprintln!(
@@ -533,24 +567,13 @@ pub(crate) fn flush_pending_root() {
 
 /// The workspace's CURRENT label, or `None` when it cannot be determined
 /// (socket error, workspace not listed). Outside herdr there is no label.
-fn live_workspace_label() -> Option<String> {
-    let Ok(ws_id) = std::env::var("HERDR_WORKSPACE_ID") else {
+fn live_workspace_label(workspace_id: Option<&str>) -> Option<String> {
+    let Some(ws_id) = workspace_id else {
         return Some(String::new());
     };
     let json = crate::ipc::call_text("workspace.list", serde_json::json!({})).ok()?;
-    let label = crate::launch::workspace_label(&json, &ws_id);
+    let label = crate::launch::workspace_label(&json, ws_id);
     (!label.is_empty()).then_some(label)
-}
-
-/// The label of the space this pane lives in, or "" when it can't be
-/// resolved — the caller then falls back to the pane's cwd.
-fn workspace_label() -> String {
-    let Ok(ws_id) = std::env::var("HERDR_WORKSPACE_ID") else {
-        return String::new();
-    };
-    crate::ipc::call_text("workspace.list", serde_json::json!({}))
-        .map(|json| crate::launch::workspace_label(&json, &ws_id))
-        .unwrap_or_default()
 }
 
 /// Roots are project state, not workspace state: one Herdr workspace may host
@@ -595,42 +618,49 @@ fn resolve_root(
 
 /// The explorer's event loop: short poll so the liveness heartbeat keeps
 /// stamping even while idle.
+/// The view the explorer opens on, instead of the file tree.
+#[derive(Default)]
+struct OpenOn {
+    /// Some(focus_query) opens the Search view.
+    search: Option<bool>,
+    quick_open: bool,
+    usage: bool,
+    /// Source Control: the commit graph.
+    graph: bool,
+}
+
 fn run_explorer(
     terminal: &mut ratatui::DefaultTerminal,
-    cwd_follower: Rc<RefCell<launch::CwdFollower>>,
+    activity: Rc<RefCell<SidebarActivity>>,
     roots: &mut RootMemory,
-    search_on_open: Option<bool>,
-    quick_open_on_open: bool,
-    usage_on_open: bool,
-    graph_on_open: bool,
+    open_on: OpenOn,
+    shortcut_notice_shown: &mut bool,
 ) -> std::io::Result<Exit> {
-    let mut app = explorer_app::App::new(roots.root.clone(), cwd_follower);
-    if graph_on_open {
+    let mut app = explorer_app::App::new(roots.root.clone(), Rc::clone(&activity));
+    if open_on.graph {
         app.open_git_graph();
     }
-    if let Some(focus_query) = search_on_open {
+    if let Some(focus_query) = open_on.search {
         app.open_content_search(focus_query);
     }
-    if quick_open_on_open {
+    if open_on.quick_open {
         app.open_quick_open();
     }
-    if usage_on_open {
+    if open_on.usage {
         app.open_usage();
     }
     loop {
         terminal.draw(|frame| app.draw(frame))?;
-        // 500ms: quick enough that a finished folder pick lands promptly,
-        // still cheap for the heartbeat.
+        // Wake at the cwd-follow cadence so a `cd` in the sibling pane lands
+        // promptly; a finished folder pick rides the same wakeup.
         let timeout = if app.is_syncing() || app.marquee_live() {
             ANIMATION_FRAME
-        } else if app.follows_fast() {
-            Duration::from_millis(200)
         } else {
-            Duration::from_millis(500)
+            launch::FOLLOW_CWD_EVERY
         };
         if event::poll(timeout)? {
             let exit = match event::read()? {
-                Event::Key(key) => app.on_key(key),
+                Event::Key(key) => app.on_key(key, shortcut_notice_shown),
                 Event::Mouse(mouse) => app.on_mouse(mouse),
                 Event::Resize(width, _) => {
                     app.on_resize(width);
@@ -645,13 +675,14 @@ fn run_explorer(
                 return Ok(exit);
             }
         }
+        app.sync_shared_settings();
         app.heartbeat();
         app.poll_picker();
         app.tick();
         if let Some(exit) = app.sync_activity() {
             return Ok(exit);
         }
-        roots.record(&app.root_path());
+        roots.record(&app.root_path(), &activity.borrow());
     }
 }
 
@@ -663,6 +694,7 @@ mod tests {
     fn memory(root: &str, label: &str, spawn_cwd: &str) -> RootMemory {
         RootMemory {
             root: root.into(),
+            workspace_id: None,
             startup_label: label.into(),
             spawn_cwd: spawn_cwd.into(),
             pending: false,

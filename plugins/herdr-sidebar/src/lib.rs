@@ -9,6 +9,7 @@ extern crate self as herdr_sidebar;
 
 pub mod actions;
 pub mod ansi;
+pub mod autohide;
 pub mod branch_ui;
 pub mod cli;
 pub mod diffview;
@@ -16,8 +17,10 @@ pub mod dock;
 pub mod editor;
 pub mod ensure;
 pub mod find;
+pub mod focus;
 pub mod fontsetup;
 pub mod git;
+pub mod gitconfirm;
 pub mod gitdeco;
 pub mod gitgraph;
 pub mod graphlabels;

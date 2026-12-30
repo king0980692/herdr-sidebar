@@ -10,9 +10,17 @@ impl App {
         // the pane label ("Explorer"/"Sidebar") — a second border read as a
         // double frame.
         let search_active = matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
-        let footer_height = if search_active
-            || matches!(self.overlay, Some(Overlay::Usage | Overlay::GitGraph(_)))
-        {
+        let search_notice = if search_active && let Some(notice) = &self.notice {
+            wrap_footer_message(notice, frame.area().width, 4)
+                .into_iter()
+                .map(|line| Line::styled(line, Style::default().fg(palette().modified)))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let footer_height = if search_active {
+            1 + search_notice.len() as u16
+        } else if matches!(self.overlay, Some(Overlay::Usage | Overlay::GitGraph(_))) {
             1
         } else {
             self.footer_height(frame.area().width)
@@ -81,8 +89,11 @@ impl App {
                 header.height.saturating_add(body.height),
             );
             self.draw_content_search(frame, search_area);
+            let [notice_area, last_line] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(footer);
+            frame.render_widget(Paragraph::new(search_notice), notice_area);
             let [hint, button] =
-                Layout::horizontal([Constraint::Min(0), Constraint::Length(3)]).areas(footer);
+                Layout::horizontal([Constraint::Min(0), Constraint::Length(3)]).areas(last_line);
             self.git_footer_zones = FooterZones::default();
             if self.sidebar_state.show_git_footer
                 && let Some(status) = &self.git_footer_status
@@ -234,9 +245,12 @@ impl App {
         frame.render_widget(Paragraph::new(footer_lines), footer_content);
         if menu_hint {
             frame.render_widget(
-                Paragraph::new("m / ctrl+rclick for menus")
-                    .style(Style::default().fg(Color::DarkGray))
-                    .alignment(Alignment::Right),
+                Paragraph::new(fit_menu_hint(
+                    footer_content.width,
+                    self.sidebar_state.letter_hotkeys,
+                ))
+                .style(Style::default().fg(Color::DarkGray))
+                .alignment(Alignment::Right),
                 footer_content,
             );
         }
@@ -266,7 +280,17 @@ impl App {
                 1,
             );
             frame.render_widget(
-                Paragraph::new(" m / ctrl+rclick: menu".dim().italic()),
+                Paragraph::new(
+                    format!(
+                        " {}",
+                        fit_menu_hint(
+                            hint_area.width.saturating_sub(1),
+                            self.sidebar_state.letter_hotkeys
+                        )
+                    )
+                    .dim()
+                    .italic(),
+                ),
                 hint_area,
             );
         }
@@ -338,6 +362,41 @@ impl App {
 
     /// The hotkey hints for the current mode.
     pub(super) fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        let searching = self.suspended_search.is_some()
+            || matches!(self.overlay, Some(Overlay::ContentSearch { .. }));
+        if searching {
+            let mut hints = vec![
+                ("↑↓", "results"),
+                ("⏎", "open match"),
+                ("tab", "change focus"),
+                ("ctrl+f", "query"),
+                ("F8", "settings"),
+                ("esc", "close search"),
+            ];
+            if self.merged() {
+                if self.sidebar_state.letter_hotkeys {
+                    hints.extend([("1", "files"), ("2", "search"), ("3", "git")]);
+                } else {
+                    hints.extend([("ctrl+1", "files"), ("ctrl+2", "search"), ("ctrl+3", "git")]);
+                }
+            }
+            return hints;
+        }
+        if !self.sidebar_state.letter_hotkeys {
+            let mut hints = vec![
+                ("↑↓", "move"),
+                ("←→", "fold"),
+                ("⏎", "toggle"),
+                ("F8", "settings"),
+                ("ctrl+p", "files"),
+                ("ctrl+f", "text"),
+                ("ctrl+q", "close"),
+            ];
+            if self.merged() {
+                hints.extend([("ctrl+1", "files"), ("ctrl+2", "search"), ("ctrl+3", "git")]);
+            }
+            return hints;
+        }
         let mut hints = vec![
             ("↑↓", "move"),
             ("←→", "fold"),
@@ -354,7 +413,7 @@ impl App {
             ("ctrl+p", "files"),
             ("ctrl+f", "text"),
             ("m", "menu"),
-            ("s", "settings"),
+            ("s/F8", "settings"),
             ("b", "hide"),
             ("q", "quit"),
         ];
@@ -408,6 +467,9 @@ impl App {
                 format!("Delete '{name}' permanently? (y/N)"),
                 palette().deleted,
             ));
+        }
+        if let Some(Overlay::ConfirmSync { prompt, .. }) = &self.overlay {
+            return Some((prompt.clone(), palette().deleted));
         }
         None
     }

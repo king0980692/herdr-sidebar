@@ -436,7 +436,10 @@ fn save(dir: &Path, path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
 }
 
 /// File-backed output avoids unbounded pipe readers and inherited-pipe hangs.
-/// curl has its own six-second deadline; the parent also kills/reaps at seven.
+/// curl has its own 20-second deadline; the parent also kills/reaps at 21.
+/// Magpie answers only after every provider has, so one unreachable provider
+/// (a sleeping machine) can hold the reply past ten seconds. This runs off the
+/// UI thread, so waiting costs nothing but a later refresh.
 fn request(url: &str, dir: &Path) -> Result<Vec<Card>, String> {
     let tmp = unique_path(dir, "response");
     let result = (|| {
@@ -454,7 +457,7 @@ fn request(url: &str, dir: &Path) -> Result<Vec<Card>, String> {
                 "--proto",
                 "=http",
                 "--max-time",
-                "6",
+                "20",
                 "--connect-timeout",
                 "2",
                 "--max-filesize",
@@ -473,7 +476,7 @@ fn request(url: &str, dir: &Path) -> Result<Vec<Card>, String> {
         let mut child = command
             .spawn()
             .map_err(|_| "Cannot start curl for Magpie")?;
-        let deadline = Instant::now() + Duration::from_secs(7);
+        let deadline = Instant::now() + Duration::from_secs(21);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
